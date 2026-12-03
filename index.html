@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="회의 녹음">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#ffffff">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>회의 녹음</title>
+<style>
+:root { --bg:#f6f7f9; --card:#fff; --text:#1d2329; --muted:#6b7480; --line:#e3e6ea; --accent:#1f6feb; --rec:#e03131; --star:#f59f00; }
+@media (prefers-color-scheme: dark) { :root { --bg:#111418; --card:#1b1f24; --text:#e8ebef; --muted:#9aa3ad; --line:#2c323a; } }
+* { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html, body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Apple SD Gothic Neo",system-ui,sans-serif; font-size:17px; }
+body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+header { display:flex; align-items:center; justify-content:space-between; padding:14px 20px; background:var(--card); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:3; }
+header h1 { margin:0; font-size:20px; }
+main { max-width:900px; margin:0 auto; padding:20px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; margin-bottom:16px; }
+button { white-space:nowrap; font:inherit; border:0; border-radius:10px; padding:11px 18px; background:var(--accent); color:#fff; cursor:pointer; }
+button.sub { background:var(--line); color:var(--text); }
+button.danger { background:transparent; color:var(--rec); }
+button:disabled { opacity:.4; }
+input, select { font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--bg); color:var(--text); width:100%; }
+label { display:block; font-size:14px; color:var(--muted); margin-bottom:12px; }
+label > * { margin-top:5px; }
+.grid { display:grid; grid-template-columns: 2fr 1fr 1fr; gap:12px; }
+.muted { color:var(--muted); font-size:14px; }
+.item { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:14px 2px; border-bottom:1px solid var(--line); }
+.item:last-child { border-bottom:0; }
+.timer { font-size:64px; font-variant-numeric:tabular-nums; text-align:center; font-weight:300; margin:6px 0; }
+.meter { height:8px; background:var(--line); border-radius:4px; overflow:hidden; margin:0 auto 18px; max-width:420px; }
+.meter > div { height:100%; width:0; background:#2f9e44; transition:width .1s; }
+.controls { display:flex; justify-content:center; gap:16px; flex-wrap:wrap; }
+.big { width:92px; height:92px; border-radius:50%; font-size:16px; padding:0; }
+.rec { background:var(--rec); }
+.starbtn { background:var(--star); }
+.note { display:flex; gap:10px; padding:9px 4px; border-bottom:1px solid var(--line); }
+.note .t { color:var(--accent); font-variant-numeric:tabular-nums; min-width:56px; cursor:pointer; }
+.warn { background:#fff3bf; color:#5c3c00; border-radius:10px; padding:10px 14px; margin-bottom:12px; display:none; }
+.dot { display:inline-block; width:10px; height:10px; border-radius:50%; background:var(--rec); margin-right:6px; animation: blink 1s infinite; }
+@keyframes blink { 50% { opacity:.2; } }
+.row { display:flex; gap:10px; }
+audio { width:100%; margin:8px 0; }
+@media (max-width:600px) { .grid { grid-template-columns:1fr; } .timer { font-size:48px; } }
+</style>
+</head>
+<body>
+<header><h1 onclick="go('home')">🎙 회의 녹음</h1><span class="muted" id="hdr"></span></header>
+<main id="app"></main>
+
+<script>
+// ---------- 저장소 (아이패드 안, IndexedDB) ----------
+const DB = { db:null,
+  open() { return new Promise((res, rej) => { const r = indexedDB.open("meeting-recorder", 1);
+    r.onupgradeneeded = () => { const d = r.result; d.createObjectStore("meetings", {keyPath:"id"});
+      d.createObjectStore("chunks", {autoIncrement:true}).createIndex("by", ["mid","part","seq"]); };
+    r.onsuccess = () => { this.db = r.result; res(); }; r.onerror = () => rej(r.error); }); },
+  tx(store, mode, fn) { return new Promise((res, rej) => { const t = this.db.transaction(store, mode); const out = fn(t.objectStore(store));
+    t.oncomplete = () => res(out && out.result !== undefined ? out.result : out); t.onerror = () => rej(t.error); }); },
+  put(m) { return this.tx("meetings", "readwrite", s => s.put(m)); },
+  get(id) { return this.tx("meetings", "readonly", s => s.get(id)); },
+  all() { return this.tx("meetings", "readonly", s => s.getAll()); },
+  addChunk(c) { return this.tx("chunks", "readwrite", s => s.add(c)); },
+  chunks(mid) { return new Promise((res, rej) => { const out = [];
+    const t = this.db.transaction("chunks"); const req = t.objectStore("chunks").index("by").openCursor(IDBKeyRange.bound([mid,0,0],[mid,1e9,1e9]));
+    req.onsuccess = () => { const c = req.result; if (c) { out.push(c.value); c.continue(); } }; t.oncomplete = () => res(out); t.onerror = () => rej(t.error); }); },
+  async remove(mid) {
+    await this.tx("meetings", "readwrite", s => s.delete(mid));
+    await new Promise((res) => { const t = this.db.transaction("chunks", "readwrite");
+      const req = t.objectStore("chunks").index("by").openCursor(IDBKeyRange.bound([mid,0,0],[mid,1e9,1e9]));
+      req.onsuccess = () => { const c = req.result; if (c) { c.delete(); c.continue(); } }; t.oncomplete = res; });
+  },
+};
+
+const $ = s => document.querySelector(s);
+const esc = s => (s ?? "").toString().replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = ms => { const s = Math.floor(ms/1000), h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60;
+  return (h ? h + ":" + String(m).padStart(2,"0") : m) + ":" + String(x).padStart(2,"0"); };
+const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset()*60000).toISOString().slice(0,10); };
+const safe = s => (s || "회의").replace(/[\\/:*?"<>|#%]/g, "").trim().slice(0, 40) || "회의";
+const MIME = ["audio/mp4", "audio/mp4;codecs=mp4a.40.2", "audio/webm;codecs=opus", "audio/webm"].find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || "";
+const EXT = MIME.includes("webm") ? "webm" : "m4a";
+
+// ---------- 화면 전환 ----------
+let rec = null;   // 녹음 중 상태
+function go(view, id) { if (rec && view !== "record") { alert("녹음 중이에요. 먼저 '끝내기'를 눌러 주세요."); return; } ({home, setup, record, detail})[view](id); }
+
+async function home() {
+  $("#hdr").textContent = "녹음은 이 아이패드에만 저장돼요";
+  const list = (await DB.all()).sort((a,b) => b.created - a.created);
+  $("#app").innerHTML = `
+    <div class="card" style="text-align:center">
+      <button class="big rec" onclick="go('setup')">새 회의<br>녹음</button>
+      <p class="muted">녹음하는 동안 이 화면을 켜 두세요. 다른 앱으로 가면 녹음이 멈출 수 있어요.</p>
+    </div>
+    <div class="card"><b>녹음 목록</b>
+      ${list.length ? list.map(m => `<div class="item" onclick="go('detail','${m.id}')">
+        <div><div>${esc(m.title)}</div><div class="muted">${m.date} · ${esc(m.type)} · ${fmt(m.duration||0)} · 메모 ${m.notes.length}개</div></div>
+        <div class="muted">${m.sent ? "✓ PC로 보냄" : m.status === "recording" ? "복구 필요" : "보내기 전"}</div></div>`).join("")
+      : `<p class="muted">아직 녹음이 없어요.</p>`}
+    </div>`;
+}
+
+function setup() {
+  $("#hdr").textContent = "";
+  $("#app").innerHTML = `
+    <div class="card">
+      <div class="grid">
+        <label>회의 제목<input id="title" placeholder="예: 설비 게이트 검토"></label>
+        <label>날짜<input id="date" type="date" value="${today()}"></label>
+        <label>유형<select id="type"><option>대면</option><option>화상</option><option>전화</option></select></label>
+      </div>
+      <label>참석자 (선택, 쉼표로 구분)<input id="people" placeholder="예: 윤 팀장, 김 과장"></label>
+      ${MIME ? "" : `<p style="color:var(--rec)">이 브라우저는 녹음을 지원하지 않아요. Safari로 열어 주세요.</p>`}
+      <div class="row" style="justify-content:flex-end"><button class="sub" onclick="go('home')">취소</button>
+      <button class="rec" onclick="startMeeting()" ${MIME ? "" : "disabled"}>● 녹음 시작</button></div>
+    </div>`;
+}
+
+// ---------- 녹음 ----------
+async function startMeeting() {
+  const m = { id: Date.now().toString(36), title: $("#title").value.trim() || "회의", date: $("#date").value || today(),
+    type: $("#type").value, people: $("#people").value.trim(), notes: [], parts: [], duration: 0,
+    created: Date.now(), status: "recording", mime: MIME, ext: EXT, sent: false };
+  await DB.put(m);
+  rec = { m, part: -1, stream: null, mr: null, partStart: 0, prevTotal: 0, paused: false, pausedAt: 0, pausedMs: 0, wake: null, ctx: null, raf: 0, tick: 0 };
+  record();
+  await startPart();
+}
+
+function elapsed() {
+  if (!rec || rec.part < 0) return 0;
+  const now = rec.paused ? rec.pausedAt : Date.now();
+  return rec.prevTotal + (now - rec.partStart - rec.pausedMs);
+}
+
+async function startPart() {
+  try {
+    rec.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation:false, noiseSuppression:false, autoGainControl:true } });
+  } catch (e) { alert("마이크를 쓸 수 없어요. 설정 > Safari > 마이크에서 허용해 주세요.\n" + e.message); return; }
+  rec.part += 1; rec.partStart = Date.now(); rec.pausedMs = 0; rec.paused = false;
+  rec.m.parts.push({ start: rec.prevTotal });
+  const mr = new MediaRecorder(rec.stream, MIME ? { mimeType: MIME, audioBitsPerSecond: 64000 } : undefined);
+  const part = rec.part, mid = rec.m.id; let seq = 0;
+  mr.ondataavailable = e => { if (e.data && e.data.size) DB.addChunk({ mid, part, seq: seq++, blob: e.data }); };
+  mr.start(5000);   // 5초마다 아이패드에 저장 (앱이 꺼져도 그때까지는 남아요)
+  rec.mr = mr;
+  rec.stream.getAudioTracks()[0].onended = () => interrupted();
+  meter(rec.stream);
+  wakeLock();
+  await DB.put(rec.m);
+  $("#warn").style.display = "none";
+  render();
+}
+
+function interrupted() {
+  if (!rec || rec.stopping) return;
+  closePart();
+  $("#warn").style.display = "block";
+  $("#warn").innerHTML = `녹음이 멈췄어요(다른 앱이 마이크를 썼거나 화면을 벗어났어요). <button onclick="startPart()">이어서 녹음</button>`;
+  render();
+}
+
+function closePart() {
+  if (!rec || !rec.mr) return;
+  rec.prevTotal = elapsed();
+  rec.m.duration = rec.prevTotal;
+  try { if (rec.mr.state !== "inactive") rec.mr.stop(); } catch {}
+  rec.stream.getTracks().forEach(t => t.stop());
+  rec.mr = null; cancelAnimationFrame(rec.raf);
+  if (rec.ctx) rec.ctx.close();
+  DB.put(rec.m);
+}
+
+function pause() {
+  if (!rec.mr) return;
+  if (!rec.paused) { rec.mr.pause(); rec.paused = true; rec.pausedAt = Date.now(); }
+  else { rec.pausedMs += Date.now() - rec.pausedAt; rec.mr.resume(); rec.paused = false; }
+  render();
+}
+
+function addNote(star) {
+  const inp = $("#memo"); const text = star ? (inp.value.trim() || "중요") : inp.value.trim();
+  if (!text) return;
+  rec.m.notes.push({ t: elapsed(), text, star: !!star });
+  inp.value = ""; DB.put(rec.m); renderNotes(); inp.focus();
+}
+
+async function stopMeeting() {
+  if (!confirm("녹음을 끝낼까요?")) return;
+  rec.stopping = true;
+  closePart();
+  await new Promise(r => setTimeout(r, 600));   // 마지막 조각 저장 기다리기
+  rec.m.status = "done"; rec.m.duration = rec.prevTotal;
+  await DB.put(rec.m);
+  if (rec.wake) rec.wake.release().catch(()=>{});
+  clearInterval(rec.tick);
+  const id = rec.m.id; rec = null;
+  detail(id);
+}
+
+async function wakeLock() { try { rec.wake = await navigator.wakeLock?.request("screen"); } catch {} }
+document.addEventListener("visibilitychange", () => {
+  if (!rec) return;
+  if (document.visibilityState === "visible") { wakeLock(); if (rec.mr && rec.stream.getAudioTracks()[0].readyState === "ended") interrupted(); }
+});
+
+function meter(stream) {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)(); rec.ctx = ctx;
+    const an = ctx.createAnalyser(); an.fftSize = 512; ctx.createMediaStreamSource(stream).connect(an);
+    const buf = new Uint8Array(an.fftSize);
+    const loop = () => { an.getByteTimeDomainData(buf); let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+      const bar = $("#lvl"); if (bar) bar.style.width = Math.min(100, peak / 64 * 100) + "%"; rec.raf = requestAnimationFrame(loop); };
+    loop();
+  } catch {}
+}
+
+function record() {
+  $("#hdr").textContent = "";
+  $("#app").innerHTML = `
+    <div class="warn" id="warn"></div>
+    <div class="card" style="text-align:center">
+      <div><b>${esc(rec.m.title)}</b> <span class="muted">${rec.m.date} · ${esc(rec.m.type)}</span></div>
+      <div class="timer" id="timer">0:00</div>
+      <div class="meter"><div id="lvl"></div></div>
+      <div class="controls">
+        <button class="big sub" id="pausebtn" onclick="pause()">일시정지</button>
+        <button class="big starbtn" onclick="addNote(true)">★<br>중요</button>
+        <button class="big rec" onclick="stopMeeting()">■<br>끝내기</button>
+      </div>
+      <p class="muted" id="state"></p>
+    </div>
+    <div class="card">
+      <div class="row"><input id="memo" placeholder="메모를 쓰고 Enter (녹음 시간과 함께 저장돼요)" enterkeyhint="done"
+        onkeydown="if(event.key==='Enter'){event.preventDefault();addNote(false)}"><button onclick="addNote(false)">추가</button></div>
+      <div id="notes" style="margin-top:8px"></div>
+    </div>`;
+  rec.tick = setInterval(() => { const t = $("#timer"); if (t) t.textContent = fmt(elapsed()); }, 250);
+  render();
+}
+function render() {
+  if (!rec) return;
+  const pb = $("#pausebtn"); if (pb) { pb.textContent = rec.paused ? "계속" : "일시정지"; pb.disabled = !rec.mr; }
+  const st = $("#state"); if (st) st.innerHTML = !rec.mr ? "멈춤" : rec.paused ? "일시정지됨" : `<span class="dot"></span>녹음 중 · 5초마다 아이패드에 저장돼요`;
+  renderNotes();
+}
+function renderNotes() {
+  const box = $("#notes"); if (!box) return;
+  box.innerHTML = rec.m.notes.slice().reverse().map(n => `<div class="note"><span class="t">${fmt(n.t)}</span><span>${n.star ? "★ " : ""}${esc(n.text)}</span></div>`).join("");
+}
+
+// ---------- 녹음 보기 / PC로 보내기 ----------
+async function files(m) {
+  const chunks = await DB.chunks(m.id);
+  const parts = [...new Set(chunks.map(c => c.part))].sort((a,b) => a-b);
+  const base = `${m.date}_${safe(m.title)}`;
+  const out = parts.map((p, i) => new File(chunks.filter(c => c.part === p).map(c => c.blob),
+    parts.length > 1 ? `${base}_part${i+1}.${m.ext}` : `${base}.${m.ext}`, { type: m.mime || "audio/mp4" }));
+  const notes = { app: "meeting-recorder", version: 1, title: m.title, date: m.date, type: m.type, people: m.people,
+    duration_ms: m.duration, parts: m.parts.map(p => p.start), notes: m.notes };
+  out.push(new File([JSON.stringify(notes, null, 1)], `${base}.notes.json`, { type: "application/json" }));
+  return out;
+}
+
+async function detail(id) {
+  const m = await DB.get(id); if (!m) return home();
+  if (m.status === "recording") {   // 앱이 녹음 중에 꺼졌던 경우
+    m.status = "done";
+    const ch = await DB.chunks(id);
+    m.duration = Math.max(m.duration, ch.length * 5000);
+    await DB.put(m);
+  }
+  const fs = await files(m);
+  const audio = fs.filter(f => !f.name.endsWith(".json"));
+  const urls = audio.map(f => URL.createObjectURL(f));
+  $("#hdr").textContent = "";
+  $("#app").innerHTML = `
+    <div class="card">
+      <div><b style="font-size:20px">${esc(m.title)}</b></div>
+      <div class="muted">${m.date} · ${esc(m.type)} · ${fmt(m.duration)} ${m.people ? "· " + esc(m.people) : ""}</div>
+      ${urls.map((u,i) => `${urls.length > 1 ? `<div class="muted">${i+1}번째 부분</div>` : ""}<audio controls src="${u}" data-start="${m.parts[i]?.start||0}"></audio>`).join("")}
+      <div class="row" style="flex-wrap:wrap;margin-top:8px">
+        <button onclick="share('${m.id}')">PC로 보내기</button>
+        <button class="sub" onclick="saveFiles('${m.id}')">파일로 저장</button>
+        <button class="danger" onclick="del('${m.id}')">삭제</button>
+      </div>
+      <p class="muted">"PC로 보내기" → <b>파일에 저장</b> → OneDrive의 <b>meeting-tool / 받은녹음</b> 폴더를 고르세요. PC의 "내 회의록" 앱에서 화자별 대본과 요약이 만들어져요.</p>
+    </div>
+    <div class="card"><b>회의 중 메모</b>
+      ${m.notes.length ? m.notes.map(n => `<div class="note"><span class="t" onclick="seek(${n.t})">${fmt(n.t)}</span><span>${n.star ? "★ " : ""}${esc(n.text)}</span></div>`).join("") : `<p class="muted">메모가 없어요.</p>`}
+    </div>`;
+}
+function seek(t) {
+  const players = [...document.querySelectorAll("audio")];
+  let p = players[0]; for (const a of players) if (+a.dataset.start <= t) p = a;
+  players.forEach(a => a.pause()); p.currentTime = (t - p.dataset.start) / 1000; p.play();
+}
+async function share(id) {
+  const m = await DB.get(id); const fs = await files(m);
+  if (navigator.canShare && navigator.canShare({ files: fs })) {
+    try { await navigator.share({ files: fs, title: m.title }); m.sent = true; await DB.put(m); detail(id); }
+    catch (e) { if (e.name !== "AbortError") alert("보내기 실패: " + e.message); }
+  } else saveFiles(id);
+}
+async function saveFiles(id) {
+  const m = await DB.get(id);
+  for (const f of await files(m)) { const a = document.createElement("a"); a.href = URL.createObjectURL(f); a.download = f.name; a.click(); await new Promise(r => setTimeout(r, 400)); }
+}
+async function del(id) {
+  const m = await DB.get(id);
+  if (!confirm(`"${m.title}" 녹음을 이 아이패드에서 지울까요?${m.sent ? "" : "\n아직 PC로 보내지 않았어요!"}`)) return;
+  await DB.remove(id); home();
+}
+
+// ---------- 시작 ----------
+(async () => {
+  await DB.open();
+  try { await navigator.storage?.persist?.(); } catch {}
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(()=>{});
+  home();
+})();
+window.addEventListener("beforeunload", e => { if (rec) { e.preventDefault(); e.returnValue = ""; } });
+</script>
+</body>
+</html>
