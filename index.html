@@ -46,11 +46,18 @@ label > * { margin-top:5px; }
 @keyframes blink { 50% { opacity:.2; } }
 .row { display:flex; gap:10px; }
 audio { width:100%; margin:8px 0; }
+.player { position:sticky; top:62px; z-index:2; }
+.seg { display:grid; grid-template-columns:96px 1fr; gap:8px; padding:8px 6px; border-radius:8px; }
+.seg.now { background:#fff4c2; color:#1d2329; }
+.seg .t { color:var(--accent); font-size:13px; cursor:pointer; }
+.sw { width:12px; height:12px; border-radius:50%; flex:none; }
+a.btn { background:var(--accent); color:#fff; border-radius:10px; padding:11px 18px; text-decoration:none; white-space:nowrap; }
+h3 { font-size:16px; margin:14px 0 6px; } ul { padding-left:20px; } mark { background:#ffe082; }
 @media (max-width:600px) { .grid { grid-template-columns:1fr; } .timer { font-size:48px; } }
 </style>
 </head>
 <body>
-<header><h1 onclick="go('home')">🎙 회의 녹음</h1><span class="muted" id="hdr"></span></header>
+<header><h1 onclick="go('home')">🎙 회의 녹음</h1><span><span class="muted" id="hdr"></span> <button class="sub" style="padding:7px 12px" onclick="go('setup2')">⚙ 설정</button></span></header>
 <main id="app"></main>
 
 <script>
@@ -88,7 +95,7 @@ const EXT = MIME.includes("webm") ? "webm" : "m4a";
 
 // ---------- 화면 전환 ----------
 let rec = null;   // 녹음 중 상태
-function go(view, id) { if (rec && view !== "record") { alert("녹음 중이에요. 먼저 '끝내기'를 눌러 주세요."); return; } ({home, setup, record, detail})[view](id); }
+function go(view, id) { if (rec && view !== "record") { alert("녹음 중이에요. 먼저 '끝내기'를 눌러 주세요."); return; } if (busy && view !== 'detail') { alert('정리하는 중이에요. 끝날 때까지 기다려 주세요.'); return; } ({home, setup, setup2, record, detail})[view](id); }
 
 async function home() {
   $("#hdr").textContent = "녹음은 이 아이패드에만 저장돼요";
@@ -96,12 +103,12 @@ async function home() {
   $("#app").innerHTML = `
     <div class="card" style="text-align:center">
       <button class="big rec" onclick="go('setup')">새 회의<br>녹음</button>
-      <p class="muted">녹음하는 동안 이 화면을 켜 두세요. 다른 앱으로 가면 녹음이 멈출 수 있어요.</p>
+      <p class="muted">녹음하는 동안 이 화면을 켜 두세요. 다른 앱으로 가면 녹음이 멈출 수 있어요.<br>녹음이 끝나면 "정리하기"로 화자별 대본과 요약을 만들고, 확인한 뒤 Notion에 저장해요.</p>
     </div>
     <div class="card"><b>녹음 목록</b>
       ${list.length ? list.map(m => `<div class="item" onclick="go('detail','${m.id}')">
         <div><div>${esc(m.title)}</div><div class="muted">${m.date} · ${esc(m.type)} · ${fmt(m.duration||0)} · 메모 ${m.notes.length}개</div></div>
-        <div class="muted">${m.sent ? "✓ PC로 보냄" : m.status === "recording" ? "복구 필요" : "보내기 전"}</div></div>`).join("")
+        <div class="muted">${m.notion_url ? "✓ Notion 저장" : m.summary ? "요약 완료" : m.status === "recording" ? "복구 필요" : "정리 전"}</div></div>`).join("")
       : `<p class="muted">아직 녹음이 없어요.</p>`}
     </div>`;
 }
@@ -111,7 +118,7 @@ function setup() {
   $("#app").innerHTML = `
     <div class="card">
       <div class="grid">
-        <label>회의 제목<input id="title" placeholder="예: 설비 게이트 검토"></label>
+        <label>회의 제목<input id="title" placeholder="예: 주간 회의"></label>
         <label>날짜<input id="date" type="date" value="${today()}"></label>
         <label>유형<select id="type"><option>대면</option><option>화상</option><option>전화</option></select></label>
       </div>
@@ -276,25 +283,175 @@ async function detail(id) {
     m.duration = Math.max(m.duration, ch.length * 5000);
     await DB.put(m);
   }
+  m.segments = m.segments || []; m.speakers = m.speakers || {};
   const fs = await files(m);
   const audio = fs.filter(f => !f.name.endsWith(".json"));
   const urls = audio.map(f => URL.createObjectURL(f));
+  const s = m.summary, cfg = settings(), ready = cfg.server && cfg.key;
   $("#hdr").textContent = "";
   $("#app").innerHTML = `
-    <div class="card">
-      <div><b style="font-size:20px">${esc(m.title)}</b></div>
-      <div class="muted">${m.date} · ${esc(m.type)} · ${fmt(m.duration)} ${m.people ? "· " + esc(m.people) : ""}</div>
+    <div class="card player">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <div><b style="font-size:20px">${esc(m.title)}</b>
+        <div class="muted">${m.date} · ${esc(m.type)} · ${fmt(m.duration)} ${m.people ? "· " + esc(m.people) : ""}</div></div>
+        ${m.notion_url ? `<a class="btn" href="${esc(m.notion_url)}" target="_blank">Notion에서 보기</a>` : ""}
+      </div>
       ${urls.map((u,i) => `${urls.length > 1 ? `<div class="muted">${i+1}번째 부분</div>` : ""}<audio controls src="${u}" data-start="${m.parts[i]?.start||0}"></audio>`).join("")}
-      <div class="row" style="flex-wrap:wrap;margin-top:8px">
-        <button onclick="share('${m.id}')">PC로 보내기</button>
-        <button class="sub" onclick="saveFiles('${m.id}')">파일로 저장</button>
+      <div id="job" class="muted" style="margin:6px 0">${esc(m.job || "")}</div>
+      <div class="row" style="flex-wrap:wrap">
+        ${!m.segments.length ? `<button onclick="processAll('${m.id}')" ${ready ? "" : "disabled"}>정리하기 (화자별 받아쓰기 → 요약)</button>`
+          : `<button class="sub" onclick="summarizeMeeting('${m.id}', true)" ${ready ? "" : "disabled"}>요약 다시 만들기</button>
+             ${m.notion_url ? "" : `<button onclick="toNotion('${m.id}')" ${ready && s ? "" : "disabled"}>Notion에 저장</button>`}`}
+        <button class="sub" onclick="share('${m.id}')">파일 보내기</button>
         <button class="danger" onclick="del('${m.id}')">삭제</button>
       </div>
-      <p class="muted">"PC로 보내기" → <b>파일에 저장</b> → OneDrive의 <b>meeting-tool / 받은녹음</b> 폴더를 고르세요. PC의 "내 회의록" 앱에서 화자별 대본과 요약이 만들어져요.</p>
+      ${ready ? "" : `<p class="muted">정리하려면 먼저 <a href="#" onclick="go('setup2');return false">⚙ 설정</a>에서 서버 주소와 앱 비밀번호를 넣어 주세요.</p>`}
     </div>
-    <div class="card"><b>회의 중 메모</b>
-      ${m.notes.length ? m.notes.map(n => `<div class="note"><span class="t" onclick="seek(${n.t})">${fmt(n.t)}</span><span>${n.star ? "★ " : ""}${esc(n.text)}</span></div>`).join("") : `<p class="muted">메모가 없어요.</p>`}
+    ${s ? `<div class="card"><b>AI 요약</b><p>${esc(s.one_line)}</p>
+      <h3>액션 아이템</h3><ul>${s.action_items.map(a => `<li>${esc(a.task)} <span class="muted">${esc([a.owner,a.due].filter(Boolean).join(" / "))}</span></li>`).join("") || "<li class='muted'>없음</li>"}</ul>
+      ${md(s.body_markdown)}
+      ${s.unclear_terms.length ? `<p class="muted">확인 필요 용어: ${s.unclear_terms.map(esc).join(", ")}</p>` : ""}</div>` : ""}
+    ${m.segments.length ? `<div class="card"><b>참석자 이름</b> <span class="muted">· 바꾼 뒤 "요약 다시 만들기"를 누르면 요약에도 반영돼요</span>
+      ${Object.keys(m.speakers).map(k => `<div class="row" style="align-items:center;margin-top:8px"><span class="sw" style="background:${color(m,k)}"></span>
+        <input value="${esc(m.speakers[k])}" onchange="renameSpeaker('${m.id}','${k}',this.value)"><span class="muted" style="white-space:nowrap">${m.segments.filter(g=>g.speaker===k).length}번</span></div>`).join("")}</div>` : ""}
+    ${m.notes.length ? `<div class="card"><b>회의 중 메모</b>
+      ${m.notes.map(n => `<div class="note"><span class="t" onclick="seek(${n.t})">${fmt(n.t)}</span><span>${n.star ? "★ " : ""}${esc(n.text)}</span></div>`).join("")}</div>` : ""}
+    ${m.segments.length ? `<div class="card"><b>대본</b> <span class="muted">· 시간을 누르면 그 부분부터 재생</span>
+      <input placeholder="대본 검색" oninput="searchSeg(this.value)" style="margin:8px 0">
+      <div id="segs">${m.segments.map((g,i) => `<div class="seg" data-start="${g.start*1000}">
+        <div><div style="font-weight:600;font-size:14px;color:${color(m,g.speaker)}">${esc(m.speakers[g.speaker] || "참석자 " + g.speaker)}</div>
+        <div class="t" onclick="seek(${g.start*1000})">${fmt(g.start*1000)}</div></div><div class="txt">${esc(g.text)}</div></div>`).join("")}</div></div>` : ""}`;
+  const players = [...document.querySelectorAll("audio")];
+  players.forEach(a => a.ontimeupdate = () => {
+    const t = +a.dataset.start + a.currentTime * 1000; let now = null;
+    document.querySelectorAll(".seg").forEach(el => { el.classList.remove("now"); if (+el.dataset.start <= t) now = el; });
+    if (now) now.classList.add("now");
+  });
+}
+const COLORS = ["#1f6feb","#d9480f","#2b8a3e","#ae3ec9","#e67700","#0c8599","#c2255c","#5f3dc4"];
+function color(m, k) { return COLORS[Math.max(0, Object.keys(m.speakers).indexOf(k)) % COLORS.length]; }
+function md(text) {
+  let html = "", inList = false;
+  for (const raw of (text||"").split("\n")) {
+    const l = raw.trim(); if (!l) continue;
+    const li = /^[-*] /.test(l);
+    if (li && !inList) { html += "<ul>"; inList = true; } if (!li && inList) { html += "</ul>"; inList = false; }
+    if (/^#+ /.test(l)) html += `<h3>${esc(l.replace(/^#+ /,""))}</h3>`;
+    else if (li) html += `<li>${esc(l.slice(2))}</li>`; else html += `<p>${esc(l)}</p>`;
+  }
+  return html + (inList ? "</ul>" : "");
+}
+function searchSeg(q) {
+  let first = null;
+  document.querySelectorAll(".seg .txt").forEach(el => {
+    const t = el.textContent; el.innerHTML = esc(t);
+    if (q && t.includes(q)) { el.innerHTML = esc(t).split(esc(q)).join(`<mark>${esc(q)}</mark>`); first = first || el; }
+  });
+  if (first) first.scrollIntoView({ block: "center" });
+}
+async function renameSpeaker(id, k, v) { const m = await DB.get(id); m.speakers[k] = v.trim() || "참석자 " + k; await DB.put(m); detail(id); }
+
+// ---------- 설정 ----------
+function settings() {
+  let c = {}; try { c = JSON.parse(localStorage.getItem("settings") || "{}"); } catch {}
+  return { server: "", key: "", ...c };
+}
+function setup2() {
+  const c = settings();
+  $("#hdr").textContent = "";
+  $("#app").innerHTML = `
+    <div class="card"><b>⚙ 설정</b> <span class="muted">· 이 아이패드에만 저장돼요</span>
+      <label style="margin-top:12px">중계 서버 주소<input id="s-server" value="${esc(c.server)}" placeholder="https://meeting-recorder.○○○.workers.dev" autocapitalize="off"></label>
+      <label>앱 비밀번호<input id="s-key" type="password" value="${esc(c.key)}" autocapitalize="off"></label>
+      <p class="muted">사내 용어집과 Notion 태그는 보안을 위해 중계 서버의 GLOSSARY, TAGS 변수에 넣어 둬요.</p>
+      <div class="row" style="justify-content:flex-end"><button class="sub" onclick="testServer()">연결 확인</button><button onclick="saveSettings()">저장</button></div>
+      <p class="muted" id="s-msg"></p>
     </div>`;
+}
+function saveSettings() {
+  const c = { server: $("#s-server").value.trim().replace(/\/$/, ""), key: $("#s-key").value.trim() };
+  try { localStorage.setItem("settings", JSON.stringify(c)); } catch {}
+  $("#s-msg").textContent = "저장했어요.";
+}
+async function testServer() {
+  saveSettings();
+  try { const r = await api("/ping");
+    $("#s-msg").textContent = `연결됨 · CLOVA ${r.clova ? "✓" : "✗ 키 없음"} · Claude ${r.claude ? "✓" : "✗ 키 없음"} · Notion ${r.notion ? "✓" : "✗ 키 없음"}`; }
+  catch (e) { $("#s-msg").textContent = "연결 안 됨: " + e.message; }
+}
+async function api(path, body, isForm) {
+  const c = settings();
+  const r = await fetch(c.server + path, { method: body ? "POST" : "GET",
+    headers: isForm ? { "X-App-Key": c.key } : { "X-App-Key": c.key, "Content-Type": "application/json" },
+    body: isForm ? body : body ? JSON.stringify(body) : undefined });
+  let j = {}; try { j = await r.json(); } catch {}
+  if (!r.ok) throw new Error(j.error || `서버 오류 ${r.status}`);
+  return j;
+}
+
+// ---------- 정리하기: 받아쓰기 → 요약 → Notion ----------
+let busy = false, procWake = null;
+async function setJob(id, text) {
+  const m = await DB.get(id); m.job = text; await DB.put(m);
+  const el = $("#job"); if (el) el.textContent = text;
+}
+async function processAll(id) {
+  if (busy) return; busy = true;
+  try { procWake = await navigator.wakeLock?.request("screen"); } catch {}
+  try {
+    await transcribeMeeting(id);
+    await summarizeMeeting(id);
+    await setJob(id, "정리됐어요. 참석자 이름을 확인하고(바꿨다면 '요약 다시 만들기') 'Notion에 저장'을 눌러 주세요.");
+  } catch (e) { await setJob(id, "오류: " + e.message); alert(e.message); }
+  finally { busy = false; procWake?.release?.().catch(()=>{}); detail(id); }
+}
+async function transcribeMeeting(id) {
+  const m = await DB.get(id);
+  const audio = (await files(m)).filter(f => !f.name.endsWith(".json"));
+  const segs = [];
+  for (let i = 0; i < audio.length; i++) {
+    await setJob(id, `1/2 받아쓰는 중${audio.length > 1 ? ` (${i+1}/${audio.length})` : ""}... 1시간 녹음은 몇 분 걸려요. 이 화면을 켜 두세요.`);
+    const fd = new FormData();
+    fd.append("media", audio[i], audio[i].name);
+    fd.append("options", JSON.stringify({}));
+    const r = await api("/transcribe", fd, true);
+    const off = (m.parts[i]?.start || 0) / 1000;
+    for (const g of r.segments) segs.push({ ...g, start: g.start + off, end: g.end + off, speaker: audio.length > 1 ? `${g.speaker}` : g.speaker });
+  }
+  const m2 = await DB.get(id);
+  m2.segments = segs;
+  const labels = [...new Set(segs.map(g => g.speaker))].sort((a,b) => a.localeCompare(b, undefined, {numeric:true}));
+  m2.speakers = Object.fromEntries(labels.map(l => [l, (m2.speakers || {})[l] || "참석자 " + l]));
+  await DB.put(m2);
+}
+function transcriptText(m, withNotes = true) {
+  let t = m.segments.map(g => `[${fmt(g.start*1000)}] ${m.speakers[g.speaker] || "참석자 " + g.speaker}: ${g.text}`).join("\n");
+  if (withNotes && (m.notes.length || m.people)) {
+    t += "\n\n[회의 중 내가 아이패드에 남긴 메모 (★는 중요 표시)]\n" + (m.people ? `참석자: ${m.people}\n` : "")
+      + m.notes.map(n => `[${fmt(n.t)}] ${n.star ? "★ " : ""}${n.text}`).join("\n");
+  }
+  return t;
+}
+async function summarizeMeeting(id, alone) {
+  if (alone) { if (busy) return; busy = true; }
+  try {
+    await setJob(id, "2/2 Claude로 요약하는 중...");
+    const m = await DB.get(id);
+    const r = await api("/summarize", { transcript: transcriptText(m), date: m.date });
+    const m2 = await DB.get(id); m2.summary = r.summary; m2.title = r.summary.title || m2.title; m2.job = alone ? "요약을 다시 만들었어요." : ""; await DB.put(m2);
+  } catch (e) { if (!alone) throw e; await setJob(id, "오류: " + e.message); alert(e.message); }
+  finally { if (alone) { busy = false; detail(id); } }
+}
+async function toNotion(id) {
+  const standalone = !busy; if (standalone) busy = true;
+  try {
+    await setJob(id, "Notion에 저장하는 중...");
+    const m = await DB.get(id);
+    const r = await api("/notion", { summary: m.summary, date: m.date, type: m.type, people: m.people,
+      transcript: transcriptText(m, false), notes: m.notes.map(n => ({ time: fmt(n.t), star: n.star, text: n.text })) });
+    const m2 = await DB.get(id); m2.notion_url = r.url; m2.job = "완료! Notion에 저장했어요."; await DB.put(m2);
+  } catch (e) { if (!standalone) throw e; await setJob(id, "오류: " + e.message); alert(e.message); }
+  finally { if (standalone) { busy = false; detail(id); } }
 }
 function seek(t) {
   const players = [...document.querySelectorAll("audio")];
@@ -314,7 +471,7 @@ async function saveFiles(id) {
 }
 async function del(id) {
   const m = await DB.get(id);
-  if (!confirm(`"${m.title}" 녹음을 이 아이패드에서 지울까요?${m.sent ? "" : "\n아직 PC로 보내지 않았어요!"}`)) return;
+  if (!confirm(`"${m.title}" 녹음과 대본을 이 아이패드에서 지울까요?${m.notion_url ? "\n(Notion에 저장된 회의록은 남아요)" : "\n아직 Notion에 저장하지 않았어요!"}`)) return;
   await DB.remove(id); home();
 }
 

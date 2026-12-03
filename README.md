@@ -1,5 +1,50 @@
-# 회의 녹음 (아이패드용)
+# 회의 녹음 (아이패드용 개인 회의록 앱)
 
-회의를 아이패드로 녹음하고, 메모와 ★중요 표시를 녹음 시간과 함께 남기는 개인용 웹앱이에요.
-녹음은 아이패드 안(브라우저 저장소)에만 저장되고, 이 저장소에는 앱 화면 코드만 있어요.
-"PC로 보내기"로 OneDrive의 meeting-tool/받은녹음 폴더에 보내면 PC의 "내 회의록" 앱이 화자별 대본과 요약을 만들어요.
+아이패드로 회의를 녹음하고, 네이버 CLOVA Speech로 화자별 받아쓰기, Claude로 요약, Notion 회의록 데이터베이스에 저장까지 하는 개인용 웹앱이에요.
+
+- 앱 주소: https://rainkissis.github.io/meeting-recorder/ (Safari → 공유 → 홈 화면에 추가)
+- 녹음, 대본, 요약은 아이패드 안에 저장돼요. 이 저장소에는 앱 코드만 있어요.
+- 키(CLOVA, Claude, Notion)는 아이패드가 아니라 중계 서버(Cloudflare Worker)의 비밀 변수에만 저장돼요.
+
+## 흐름
+
+1. **녹음**: 일시정지, 메모, ★중요 표시(녹음 시간과 함께 저장). 5초마다 아이패드에 저장돼서 앱이 꺼져도 남아요.
+2. **정리하기**: 녹음 → 중계 서버 → CLOVA Speech(화자 구분) → Claude 요약(사내 용어집, 회의 중 메모 반영)
+3. **확인**: 참석자 이름 바꾸기, 대본 검색, 시간을 눌러 그 부분 재생
+4. **Notion에 저장**: 회의록 DB에 새 페이지(액션 아이템, 주제별 정리, 메모, 받아쓰기 원문)
+
+## 중계 서버 만들기 (처음 한 번, PC에서 10분)
+
+아이패드 브라우저는 보안 규칙 때문에 CLOVA·Notion에 직접 접속할 수 없어서, 키를 맡아 대신 전달해 주는 작은 서버가 필요해요. Cloudflare 무료 요금제로 충분해요.
+
+1. [Cloudflare](https://dash.cloudflare.com/sign-up)에 무료 가입해요.
+2. 왼쪽 메뉴 **Compute (Workers)** → **Workers & Pages** → **Create** → **Start with Hello World** → 이름을 `meeting-recorder`로 → **Deploy**.
+3. **Edit code**를 누르고, 기존 코드를 모두 지운 뒤 이 저장소의 [`server/worker.js`](server/worker.js) 내용을 붙여 넣고 **Deploy**.
+4. Worker의 **Settings → Variables and Secrets → Add**에서 아래 8개를 **Secret**으로 추가해요.
+
+   | 이름 | 값 |
+   | --- | --- |
+   | `APP_KEY` | 앱 비밀번호. 아무 긴 문자열(예: 영문+숫자 20자) |
+   | `CLOVA_INVOKE_URL` | CLOVA Speech 도메인 → 빌더 → 설정 → 연동 정보의 Invoke URL |
+   | `CLOVA_SECRET_KEY` | 같은 화면의 Secret Key |
+   | `ANTHROPIC_API_KEY` | PC `meeting-tool\keys.txt`의 같은 이름 값 |
+   | `NOTION_TOKEN` | PC `meeting-tool\keys.txt`의 같은 이름 값 |
+   | `NOTION_DATA_SOURCE_ID` | PC `meeting-tool\keys.txt`의 같은 이름 값 |
+   | `GLOSSARY` | 사내 용어집. PC `meeting-tool\glossary.txt` 내용을 그대로 붙여 넣기 |
+   | `TAGS` | 기존 Notion 태그를 쉼표로 (예: `보고, 회의`) |
+
+5. Worker 주소(`https://meeting-recorder.<내 이름>.workers.dev`)를 복사해요.
+6. 아이패드 앱 → **⚙ 설정**에 서버 주소와 앱 비밀번호를 넣고 **연결 확인**을 눌러 CLOVA ✓ Claude ✓ Notion ✓ 이 뜨면 끝이에요.
+
+## CLOVA Speech 준비
+
+1. [네이버 클라우드](https://www.ncloud.com)에 가입하고 결제 수단을 등록해요.
+2. 콘솔 → AI Services → **CLOVA Speech** → 이용 신청 → **도메인 생성**(장문 인식, 한국어).
+3. 도메인의 빌더 → 설정 → 연동 정보에서 Invoke URL과 Secret Key를 복사해요.
+
+## 알아 둘 점
+
+- 아이패드는 한 번에 한 앱만 마이크를 쓸 수 있어요. 녹음 중 다른 앱으로 가면 녹음이 멈출 수 있고, 돌아오면 "이어서 녹음"이 떠요.
+- 받아쓰기 중에는 화면을 켜 두세요. 1시간 녹음은 보통 몇 분 걸려요.
+- 녹음이 여러 조각으로 나뉘면 조각마다 따로 받아써서, 조각끼리 화자 번호가 다를 수 있어요.
+- "파일 보내기"로 녹음과 메모 파일을 OneDrive 등에 백업할 수도 있어요(PC의 "내 회의록" 앱과 호환).
