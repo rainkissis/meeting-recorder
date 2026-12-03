@@ -1,0 +1,4 @@
+name = "dry-pond-4965-meeting-recorder"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
