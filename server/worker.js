@@ -15,7 +15,9 @@
 const ALLOWED_ORIGINS = ["https://rainkissis.github.io"];
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, rawEnv) {
+    // 대시보드에 붙여 넣을 때 앞뒤에 섞인 공백·줄바꿈을 없애요
+    const env = Object.fromEntries(Object.entries(rawEnv).map(([k, v]) => [k, typeof v === "string" ? v.trim() : v]));
     const origin = req.headers.get("Origin") || "";
     const allowed = [...ALLOWED_ORIGINS, ...(env.EXTRA_ORIGINS || "").split(",").map(x => x.trim()).filter(Boolean)];
     const cors = {
@@ -28,7 +30,7 @@ export default {
     const json = (data, status = 200) =>
       new Response(JSON.stringify(data), { status, headers: { ...cors, "Content-Type": "application/json; charset=utf-8" } });
 
-    if (!env.APP_KEY || req.headers.get("X-App-Key") !== env.APP_KEY) return json({ error: "앱 비밀번호가 맞지 않아요." }, 401);
+    if (!env.APP_KEY || (req.headers.get("X-App-Key") || "").trim() !== env.APP_KEY) return json({ error: "앱 비밀번호가 맞지 않아요." }, 401);
     const path = new URL(req.url).pathname;
     try {
       if (path === "/ping") return json({ ok: true, clova: !!env.CLOVA_SECRET_KEY, claude: !!env.ANTHROPIC_API_KEY, notion: !!env.NOTION_TOKEN });
@@ -49,7 +51,6 @@ async function transcribe(req, env) {
   if (!media) throw new Error("녹음 파일이 없어요.");
   const opts = JSON.parse(form.get("options") || "{}");
   const diarization = { enable: true };
-  if (opts.speakers) { diarization.speakerCountMin = +opts.speakers; diarization.speakerCountMax = +opts.speakers; }
   const params = {
     language: opts.language || "ko-KR",
     completion: "sync",
@@ -63,7 +64,7 @@ async function transcribe(req, env) {
 
   const body = new FormData();
   body.append("media", media, media.name || "audio.m4a");
-  body.append("params", new Blob([JSON.stringify(params)], { type: "application/json" }));
+  body.append("params", JSON.stringify(params));  // 파일이 아니라 글자 필드로 보내야 CLOVA가 읽어요
   const r = await fetch(env.CLOVA_INVOKE_URL.replace(/\/$/, "") + "/recognizer/upload", {
     method: "POST", headers: { "X-CLOVASPEECH-API-KEY": env.CLOVA_SECRET_KEY }, body,
   });
