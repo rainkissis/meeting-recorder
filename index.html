@@ -299,9 +299,13 @@ async function detail(id) {
       ${urls.map((u,i) => `${urls.length > 1 ? `<div class="muted">${i+1}번째 부분</div>` : ""}<audio controls src="${u}" data-start="${m.parts[i]?.start||0}"></audio>`).join("")}
       <div id="job" class="muted" style="margin:6px 0">${esc(m.job || "")}</div>
       <div class="row" style="flex-wrap:wrap">
-        ${!m.segments.length ? `<button onclick="processAll('${m.id}')" ${ready ? "" : "disabled"}>정리하기 (화자별 받아쓰기 → 요약)</button>`
+        ${!m.segments.length ? `${m.tx ? `<button onclick="processAll('${m.id}')" ${ready ? "" : "disabled"}>이어서 정리하기 (${m.tx.engine === "clova" ? "CLOVA" : "무료"})</button>` : ""}
+             ${m.tx?.engine !== "whisper" ? `<button ${m.tx ? 'class="sub"' : ""} onclick="processAll('${m.id}', 'whisper')" ${ready ? "" : "disabled"}>정리하기 (무료)</button>` : ""}
+             ${m.tx?.engine !== "clova" ? `<button class="sub" onclick="processAll('${m.id}', 'clova')" ${ready ? "" : "disabled"}>정밀 정리 (CLOVA · 화자 구분 · 유료)</button>` : ""}
+             ${m.tx ? `<button class="sub" onclick="redoTranscript('${m.id}')">처음부터</button>` : ""}`
           : `<button class="sub" onclick="summarizeMeeting('${m.id}', true)" ${ready ? "" : "disabled"}>요약 다시 만들기</button>
-             ${m.notion_url ? "" : `<button onclick="toNotion('${m.id}')" ${ready && s ? "" : "disabled"}>Notion에 저장</button>`}`}
+             ${m.notion_url ? "" : `<button onclick="toNotion('${m.id}')" ${ready && s ? "" : "disabled"}>Notion에 저장</button>`}
+             <button class="sub" onclick="redoTranscript('${m.id}')">다시 받아쓰기</button>`}
         <button class="sub" onclick="share('${m.id}')">파일 보내기</button>
         <button class="danger" onclick="del('${m.id}')">삭제</button>
       </div>
@@ -354,7 +358,7 @@ async function renameSpeaker(id, k, v) { const m = await DB.get(id); m.speakers[
 // ---------- 설정 ----------
 function settings() {
   let c = {}; try { c = JSON.parse(localStorage.getItem("settings") || "{}"); } catch {}
-  return { server: "", key: "", ...c };
+  return { server: "", key: "", lang: "ko", ...c };
 }
 function setup2() {
   const c = settings();
@@ -363,20 +367,21 @@ function setup2() {
     <div class="card"><b>⚙ 설정</b> <span class="muted">· 이 아이패드에만 저장돼요</span>
       <label style="margin-top:12px">중계 서버 주소<input id="s-server" value="${esc(c.server)}" placeholder="https://meeting-recorder.○○○.workers.dev" autocapitalize="off"></label>
       <label>앱 비밀번호<input id="s-key" type="password" value="${esc(c.key)}" autocapitalize="off"></label>
+      <label>무료 엔진 받아쓰기 언어<select id="s-lang"><option value="ko">한국어</option><option value="auto" ${c.lang === "auto" ? "selected" : ""}>자동 감지 (영어 회의, 섞인 회의)</option></select></label>
       <p class="muted">사내 용어집과 Notion 태그는 보안을 위해 중계 서버의 GLOSSARY, TAGS 변수에 넣어 둬요.</p>
       <div class="row" style="justify-content:flex-end"><button class="sub" onclick="testServer()">연결 확인</button><button onclick="saveSettings()">저장</button></div>
       <p class="muted" id="s-msg"></p>
     </div>`;
 }
 function saveSettings() {
-  const c = { server: $("#s-server").value.trim().replace(/\/$/, ""), key: $("#s-key").value.trim() };
+  const c = { server: $("#s-server").value.trim().replace(/\/$/, ""), key: $("#s-key").value.trim(), lang: $("#s-lang").value };
   try { localStorage.setItem("settings", JSON.stringify(c)); } catch {}
   $("#s-msg").textContent = "저장했어요.";
 }
 async function testServer() {
   saveSettings();
   try { const r = await api("/ping");
-    $("#s-msg").textContent = `연결됨 · CLOVA ${r.clova ? "✓" : "✗ 키 없음"} · Claude ${r.claude ? "✓" : "✗ 키 없음"} · Notion ${r.notion ? "✓" : "✗ 키 없음"}`; }
+    $("#s-msg").textContent = `연결됨 · 무료 엔진 ${r.whisper ? "✓" : "✗ 연결 안 됨"} · CLOVA ${r.clova ? "✓" : "✗ 키 없음"} · Claude ${r.claude ? "✓" : "✗ 키 없음"} · Notion ${r.notion ? "✓" : "✗ 키 없음"}`; }
   catch (e) { $("#s-msg").textContent = "연결 안 됨: " + e.message; }
 }
 async function api(path, body, isForm) {
@@ -395,33 +400,186 @@ async function setJob(id, text) {
   const m = await DB.get(id); m.job = text; await DB.put(m);
   const el = $("#job"); if (el) el.textContent = text;
 }
-async function processAll(id) {
+async function processAll(id, engine) {
   if (busy) return; busy = true;
   try { procWake = await navigator.wakeLock?.request("screen"); } catch {}
   try {
-    await transcribeMeeting(id);
+    await transcribeMeeting(id, engine);
     await summarizeMeeting(id);
-    await setJob(id, "정리됐어요. 참석자 이름을 확인하고(바꿨다면 '요약 다시 만들기') 'Notion에 저장'을 눌러 주세요.");
+    const m = await DB.get(id);
+    await setJob(id, m.engine === "whisper"
+      ? "정리됐어요. 대본과 요약을 확인하고 'Notion에 저장'을 눌러 주세요."
+      : "정리됐어요. 참석자 이름을 확인하고(바꿨다면 '요약 다시 만들기') 'Notion에 저장'을 눌러 주세요.");
   } catch (e) { await setJob(id, "오류: " + e.message); alert(e.message); }
   finally { busy = false; procWake?.release?.().catch(()=>{}); detail(id); }
 }
-async function transcribeMeeting(id) {
+async function redoTranscript(id) {
+  if (!confirm("받아쓰기와 요약을 지우고 처음부터 다시 할까요? (녹음과 메모는 그대로예요)")) return;
   const m = await DB.get(id);
-  const audio = (await files(m)).filter(f => !f.name.endsWith(".json"));
-  const segs = [];
-  for (let i = 0; i < audio.length; i++) {
-    await setJob(id, `1/2 받아쓰는 중${audio.length > 1 ? ` (${i+1}/${audio.length})` : ""}... 1시간 녹음은 몇 분 걸려요. 이 화면을 켜 두세요.`);
-    const fd = new FormData();
-    fd.append("media", audio[i], audio[i].name);
-    fd.append("options", JSON.stringify({}));
-    const r = await api("/transcribe", fd, true);
-    const off = (m.parts[i]?.start || 0) / 1000;
-    for (const g of r.segments) segs.push({ ...g, start: g.start + off, end: g.end + off, speaker: audio.length > 1 ? `${g.speaker}` : g.speaker });
+  delete m.segments; delete m.summary; delete m.tx; delete m.engine; m.speakers = {}; m.job = "";
+  await DB.put(m); detail(id);
+}
+
+// ---------- 녹음 읽기: 16kHz 한 채널로 풀어서 조각내기 ----------
+const SR = 16000, CHUNK_SEC = 5;
+async function decodeBlob(blob) {
+  const buf = await blob.arrayBuffer();
+  const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const ab = await new Promise((res, rej) => { const p = new Ctx(1, SR, SR).decodeAudioData(buf, res, rej); if (p && p.then) p.then(res, rej); });
+  if (ab.numberOfChannels === 1) return ab.getChannelData(0);
+  const n = ab.length, out = new Float32Array(n);
+  for (let c = 0; c < ab.numberOfChannels; c++) { const d = ab.getChannelData(c); for (let i = 0; i < n; i++) out[i] += d[i] / ab.numberOfChannels; }
+  return out;
+}
+// 긴 녹음은 아이패드 메모리를 아끼려고 win개 조각(5초 단위)씩 나눠서 풀어요.
+// 첫 조각에 파일 머리말이 있어서, 뒤쪽 묶음 앞에 첫 조각을 붙여 풀고 그 길이만큼 잘라 내요.
+async function* audioWindows(blobs, win) {
+  const whole = async function* () {
+    const x = await decodeBlob(new Blob(blobs)); const W = win * CHUNK_SEC * SR;
+    for (let a = 0, w = 0; a < x.length; a += W, w++) yield { w, start: a, x: x.subarray(a, Math.min(x.length, a + W)) };
+  };
+  if (blobs.length <= win) { yield* whole(); return; }
+  let h = 0; try { h = (await decodeBlob(blobs[0])).length; } catch {}
+  const part = async a => {
+    const b = Math.min(blobs.length, a + win);
+    let y; try { y = await decodeBlob(new Blob([blobs[0], ...blobs.slice(a, b)])); } catch { return null; }
+    const extra = y.length - h;
+    if (extra <= SR * 0.5 || extra > ((b - a) * CHUNK_SEC + 3) * SR) return null;
+    return y.subarray(h);
+  };
+  const second = await part(win);
+  if (!second) { yield* whole(); return; }
+  const first = await decodeBlob(new Blob(blobs.slice(0, win)));
+  let start = 0;
+  yield { w: 0, start, x: first }; start += first.length;
+  yield { w: 1, start, x: second }; start += second.length;
+  for (let a = 2 * win, w = 2; a < blobs.length; a += win, w++) {
+    const y = await part(a);
+    if (!y) throw new Error("긴 녹음을 나눠 읽다가 문제가 생겼어요. '이어서 정리하기'를 다시 눌러 주세요.");
+    yield { w, start, x: y }; start += y.length;
   }
+}
+// 20~28초 사이에서 가장 조용한 곳을 골라 자르기
+function cutPieces(x) {
+  const out = [], L = x.length, MAX = 28 * SR, MIN = 20 * SR, F = SR / 10;
+  let s = 0;
+  while (L - s > MAX) {
+    let best = s + MAX, bestE = Infinity;
+    for (let p = s + MIN; p + F <= s + MAX; p += F / 2) {
+      let e = 0; for (let i = p; i < p + F; i += 4) e += x[i] * x[i];
+      if (e < bestE) { bestE = e; best = p + F / 2; }
+    }
+    out.push([s, best]); s = best;
+  }
+  if (L - s > SR / 2) out.push([s, L]);
+  return out;
+}
+function rms(x) { let e = 0; for (let i = 0; i < x.length; i += 4) e += x[i] * x[i]; return Math.sqrt(e / Math.max(1, x.length / 4)); }
+function wav(x) {
+  const b = new ArrayBuffer(44 + x.length * 2), v = new DataView(b);
+  const w = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, 36 + x.length * 2, true); w(8, "WAVE"); w(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, SR, true);
+  v.setUint32(28, SR * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, "data"); v.setUint32(40, x.length * 2, true);
+  for (let i = 0; i < x.length; i++) { const t = Math.max(-1, Math.min(1, x[i])); v.setInt16(44 + i * 2, t < 0 ? t * 0x8000 : t * 0x7fff, true); }
+  return new Blob([b], { type: "audio/wav" });
+}
+// 무료 엔진이 같은 말을 되풀이하는 현상 정리
+function tidy(t) {
+  t = (t || "").replace(/\s+/g, " ").trim();
+  for (let i = 0; i < 3; i++) t = t.replace(/(.{1,40}?)(?:[\s,.!?]*\1){3,}/gu, "$1");
+  return t;
+}
+function tidySegments(segs) {
+  const out = [];
+  for (const g of segs) {
+    const text = tidy(g.text);
+    if (!text || /^회의 용어:/.test(text)) continue;
+    const n = out.length;
+    if (n >= 2 && out[n-1].text === text && out[n-2].text === text) continue;
+    out.push({ ...g, text });
+  }
+  return out;
+}
+
+// ---------- 받아쓰기: 무료(Whisper) 또는 정밀(CLOVA) ----------
+// 조각마다 결과를 저장해서, 중간에 멈춰도 '이어서 정리하기'로 남은 부분만 해요.
+async function transcribeMeeting(id, engine) {
+  let m = await DB.get(id);
+  if (m.tx && (!engine || m.tx.engine === engine)) engine = m.tx.engine;
+  else m.tx = { engine: engine || "whisper", done: {} };
+  engine = m.tx.engine;
+  const tx = m.tx; await DB.put(m);
+  let saving = Promise.resolve();
+  const save = () => (saving = saving.then(async () => { const mm = await DB.get(id); mm.tx = tx; await DB.put(mm); }));
+  const chunks = await DB.chunks(id);
+  const parts = [...new Set(chunks.map(c => c.part))].sort((a, b) => a - b);
+  const total = Math.max(1, m.duration / 1000);
+  const name = engine === "whisper" ? "무료 엔진" : "CLOVA";
+  let doneSec = 0, fails = 0, streak = 0, lastErr = "", endSec = 0;
+  const show = () => setJob(id, `1/2 ${name}로 받아쓰는 중... ${Math.min(99, Math.round(doneSec / total * 100))}% (${fmt(doneSec*1000)} / ${fmt(total*1000)}) 이 화면을 켜 두세요.`);
+  const run = async (key, fn) => {
+    if (tx.done[key]) return;
+    if (streak >= 3) { fails++; return; }
+    try { tx.done[key] = await fn(); streak = 0; await save(); }
+    catch (e) { fails++; streak++; lastErr = e.message; }
+  };
+  for (let pi = 0; pi < parts.length; pi++) {
+    const blobs = chunks.filter(c => c.part === parts[pi]).map(c => c.blob);
+    const off = (m.parts[pi]?.start || 0) / 1000;
+    if (engine === "clova" && blobs.length <= 720) {   // 1시간 이하는 파일 그대로 CLOVA로
+      await show();
+      await run(`${pi}:all`, async () => {
+        const fd = new FormData();
+        fd.append("media", new File(blobs, `part${pi+1}.${m.ext}`, { type: m.mime || "audio/mp4" }));
+        fd.append("options", "{}");
+        const r = await api("/transcribe", fd, true);
+        return r.segments.map(g => ({ ...g, start: g.start + off, end: g.end + off }));
+      });
+      doneSec += blobs.length * CHUNK_SEC; continue;
+    }
+    const win = engine === "clova" ? 240 : 120;    // CLOVA 20분, 무료 10분씩 풀기
+    for await (const { w, start, x } of audioWindows(blobs, win)) {
+      const base = off + start / SR;
+      if (engine === "clova") {
+        await show();
+        await run(`${pi}:${w}`, async () => {
+          const fd = new FormData(); fd.append("media", new File([wav(x)], `part${pi+1}_${w+1}.wav`, { type: "audio/wav" })); fd.append("options", "{}");
+          const r = await api("/transcribe", fd, true);
+          return r.segments.map(g => ({ ...g, start: g.start + base, end: g.end + base, speaker: `${w+1}-${g.speaker}` }));
+        });
+      } else {
+        const pieces = cutPieces(x); let next = 0;
+        const worker = async () => {
+          while (next < pieces.length) {
+            const k = next++, [a, b] = pieces[k], y = x.subarray(a, b);
+            await run(`${pi}:${w}:${k}`, async () => {
+              if (rms(y) < 0.0015) return [];   // 거의 무음은 보내지 않아요
+              const fd = new FormData(); fd.append("audio", wav(y), "piece.wav"); fd.append("language", settings().lang || "ko");
+              const r = await api("/whisper", fd, true);
+              const t0 = base + a / SR;
+              return r.segments.map(g => ({ start: t0 + g.start, end: t0 + Math.min(g.end, (b - a) / SR), text: g.text, speaker: "1" }));
+            });
+            doneSec += (b - a) / SR; await show();
+          }
+        };
+        await Promise.all([worker(), worker(), worker()]);
+      }
+      if (engine === "clova") doneSec += x.length / SR;
+      endSec = base + x.length / SR;
+    }
+  }
+  await saving;
+  if (fails) throw new Error(`${fails}개 부분을 받아쓰지 못했어요 (${lastErr}). 다 된 부분은 저장돼 있어요. '이어서 정리하기'를 누르면 남은 부분만 다시 해요.`);
+  const order = k => k.split(":").map(Number);
+  const keys = Object.keys(tx.done).sort((a, b) => { const x = order(a), y = order(b); for (let i = 0; i < 3; i++) if ((x[i]||0) !== (y[i]||0)) return (x[i]||0) - (y[i]||0); return 0; });
+  let segs = keys.flatMap(k => tx.done[k]);
+  if (engine === "whisper") segs = tidySegments(segs);
   const m2 = await DB.get(id);
-  m2.segments = segs;
+  m2.segments = segs; m2.engine = engine; m2.tx = tx;
+  if (endSec) m2.duration = Math.round(endSec * 1000);   // 실제 소리 길이로 바로잡기
   const labels = [...new Set(segs.map(g => g.speaker))].sort((a,b) => a.localeCompare(b, undefined, {numeric:true}));
-  m2.speakers = Object.fromEntries(labels.map(l => [l, (m2.speakers || {})[l] || "참석자 " + l]));
+  m2.speakers = Object.fromEntries(labels.map(l => [l, (m2.speakers || {})[l] || (engine === "whisper" ? "참석자" : "참석자 " + l)]));
   await DB.put(m2);
 }
 function transcriptText(m, withNotes = true) {
@@ -437,7 +595,7 @@ async function summarizeMeeting(id, alone) {
   try {
     await setJob(id, "2/2 Claude로 요약하는 중...");
     const m = await DB.get(id);
-    const r = await api("/summarize", { transcript: transcriptText(m), date: m.date });
+    const r = await api("/summarize", { transcript: transcriptText(m), date: m.date, noSpeakers: m.engine === "whisper" });
     const m2 = await DB.get(id); m2.summary = r.summary; m2.title = r.summary.title || m2.title; m2.job = alone ? "요약을 다시 만들었어요." : ""; await DB.put(m2);
   } catch (e) { if (!alone) throw e; await setJob(id, "오류: " + e.message); alert(e.message); }
   finally { if (alone) { busy = false; detail(id); } }
@@ -447,7 +605,7 @@ async function toNotion(id) {
   try {
     await setJob(id, "Notion에 저장하는 중...");
     const m = await DB.get(id);
-    const r = await api("/notion", { summary: m.summary, date: m.date, type: m.type, people: m.people,
+    const r = await api("/notion", { summary: m.summary, date: m.date, type: m.type, people: m.people, source: m.engine,
       transcript: transcriptText(m, false), notes: m.notes.map(n => ({ time: fmt(n.t), star: n.star, text: n.text })) });
     const m2 = await DB.get(id); m2.notion_url = r.url; m2.job = "완료! Notion에 저장했어요."; await DB.put(m2);
   } catch (e) { if (!standalone) throw e; await setJob(id, "오류: " + e.message); alert(e.message); }

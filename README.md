@@ -1,6 +1,6 @@
 # 회의 녹음 (아이패드용 개인 회의록 앱)
 
-아이패드로 회의를 녹음하고, 네이버 CLOVA Speech로 화자별 받아쓰기, Claude로 요약, Notion 회의록 데이터베이스에 저장까지 하는 개인용 웹앱이에요.
+아이패드로 회의를 녹음하고, 받아쓰기(무료 Whisper 또는 네이버 CLOVA Speech), Claude로 요약, Notion 회의록 데이터베이스에 저장까지 하는 개인용 웹앱이에요.
 
 - 앱 주소: https://rainkissis.github.io/meeting-recorder/ (Safari → 공유 → 홈 화면에 추가)
 - 녹음, 대본, 요약은 아이패드 안에 저장돼요. 이 저장소에는 앱 코드만 있어요.
@@ -9,7 +9,11 @@
 ## 흐름
 
 1. **녹음**: 일시정지, 메모, ★중요 표시(녹음 시간과 함께 저장). 5초마다 아이패드에 저장돼서 앱이 꺼져도 남아요.
-2. **정리하기**: 녹음 → 중계 서버 → CLOVA Speech(화자 구분) → Claude 요약(사내 용어집, 회의 중 메모 반영)
+2. **정리하기**: 엔진을 골라요.
+   - **정리하기 (무료)**: Cloudflare Workers AI의 Whisper large-v3-turbo. 하루 약 3시간 30분까지 무료, 화자 구분 없음.
+   - **정밀 정리 (CLOVA)**: 화자 구분, 유료(Basic 1시간 약 1,680원).
+   - 긴 녹음은 아이패드가 자동으로 나눠서 보내요(무료 30초 안팎, CLOVA 20분). 다 된 부분은 저장되고, 멈추면 **이어서 정리하기**로 남은 부분만 해요.
+   - 그다음 Claude가 요약해요(사내 용어집, 회의 중 메모 반영).
 3. **확인**: 참석자 이름 바꾸기, 대본 검색, 시간을 눌러 그 부분 재생
 4. **Notion에 저장**: 회의록 DB에 새 페이지(액션 아이템, 주제별 정리, 메모, 받아쓰기 원문)
 
@@ -33,8 +37,9 @@
    | `GLOSSARY` | 사내 용어집. PC `meeting-tool\glossary.txt` 내용을 그대로 붙여 넣기 |
    | `TAGS` | 기존 Notion 태그를 쉼표로 (예: `보고, 회의`) |
 
-5. Worker 주소(`https://meeting-recorder.<내 이름>.workers.dev`)를 복사해요.
-6. 아이패드 앱 → **⚙ 설정**에 서버 주소와 앱 비밀번호를 넣고 **연결 확인**을 눌러 CLOVA ✓ Claude ✓ Notion ✓ 이 뜨면 끝이에요.
+5. 무료 엔진: Worker의 **Settings → Bindings → Add → Workers AI**, 이름(Variable name)은 `AI` → **Deploy**.
+6. Worker 주소(`https://meeting-recorder.<내 이름>.workers.dev`)를 복사해요.
+7. 아이패드 앱 → **⚙ 설정**에 서버 주소와 앱 비밀번호를 넣고 **연결 확인**을 눌러 무료 엔진 ✓ Claude ✓ Notion ✓ 이 뜨면 끝이에요(CLOVA는 정밀 정리를 쓸 때만 필요해요).
 
 ## CLOVA Speech 준비
 

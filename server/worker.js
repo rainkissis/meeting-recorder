@@ -1,5 +1,5 @@
 // 회의 녹음 앱의 중계 서버 (Cloudflare Workers, 무료 요금제로 충분)
-// 아이패드 앱 → 이 서버 → CLOVA Speech / Claude / Notion
+// 아이패드 앱 → 이 서버 → 받아쓰기(무료 Whisper 또는 CLOVA Speech) / Claude / Notion
 // 키는 이 서버의 "비밀 변수"에만 저장되고 아이패드에는 남지 않아요.
 //
 // Cloudflare 대시보드 > Workers > 이 Worker > Settings > Variables and Secrets 에 추가:
@@ -11,6 +11,8 @@
 //   NOTION_DATA_SOURCE_ID  회의록 데이터베이스의 data source ID (PC 도구 keys.txt 의 값과 같아요)
 //   GLOSSARY           사내 용어집 (한 줄에 하나, "올바른 표기 = 잘못 들리는 표기") — 받아쓰기 힌트와 요약 교정에 쓰여요
 //   TAGS               기존 Notion 태그 (쉼표로 구분)
+//
+// 무료 엔진(Whisper)을 쓰려면 Settings > Bindings 에 Workers AI 를 추가하고 이름을 AI 로 하세요.
 
 const ALLOWED_ORIGINS = ["https://rainkissis.github.io"];
 
@@ -33,8 +35,9 @@ export default {
     if (!env.APP_KEY || (req.headers.get("X-App-Key") || "").trim() !== env.APP_KEY) return json({ error: "앱 비밀번호가 맞지 않아요." }, 401);
     const path = new URL(req.url).pathname;
     try {
-      if (path === "/ping") return json({ ok: true, clova: !!env.CLOVA_SECRET_KEY, claude: !!env.ANTHROPIC_API_KEY, notion: !!env.NOTION_TOKEN });
+      if (path === "/ping") return json({ ok: true, clova: !!env.CLOVA_SECRET_KEY, whisper: !!env.AI, claude: !!env.ANTHROPIC_API_KEY, notion: !!env.NOTION_TOKEN });
       if (path === "/transcribe" && req.method === "POST") return json(await transcribe(req, env));
+      if (path === "/whisper" && req.method === "POST") return json(await whisper(req, env));
       if (path === "/summarize" && req.method === "POST") return json(await summarize(await req.json(), env));
       if (path === "/notion" && req.method === "POST") return json(await saveNotion(await req.json(), env));
       return json({ error: "없는 주소예요." }, 404);
@@ -82,6 +85,34 @@ async function transcribe(req, env) {
   };
 }
 
+// ---------- 무료 엔진: Cloudflare Workers AI Whisper (화자 구분 없음) ----------
+// 아이패드가 녹음을 30초 안팎의 조각(16kHz WAV)으로 나눠 하나씩 보내요.
+async function whisper(req, env) {
+  if (!env.AI) throw new Error("무료 엔진이 아직 연결되지 않았어요. Cloudflare에서 Worker > Settings > Bindings에 Workers AI(이름 AI)를 추가해 주세요.");
+  const form = await req.formData();
+  const audio = form.get("audio");
+  if (!audio) throw new Error("녹음 조각이 없어요.");
+  const bytes = new Uint8Array(await audio.arrayBuffer());
+  if (bytes.length > 8_000_000) throw new Error("녹음 조각이 너무 커요.");
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  const input = {
+    audio: btoa(bin),
+    task: "transcribe",
+    vad_filter: true,                    // 말소리 없는 부분 건너뛰기
+    condition_on_previous_text: false,   // 같은 말이 계속 반복되는 현상 줄이기
+  };
+  const lang = (form.get("language") || "ko").toString();
+  if (lang !== "auto") input.language = lang;
+  const words = glossaryLines(env).map(l => l.split("=")[0].replace(/\(.*?\)/g, "").trim()).filter(Boolean).slice(0, 60);
+  if (words.length) input.initial_prompt = "회의 용어: " + words.join(", ");
+  const r = await env.AI.run("@cf/openai/whisper-large-v3-turbo", input);
+  return {
+    segments: (r.segments || []).map(g => ({ start: +g.start || 0, end: +g.end || 0, text: (g.text || "").trim() })).filter(g => g.text),
+    text: r.text || "",
+  };
+}
+
 // ---------- Claude: 회의록 요약 ----------
 const SUMMARY_SCHEMA = {
   type: "object",
@@ -109,11 +140,11 @@ function glossaryLines(env) {
   return (env.GLOSSARY || "").split("\n").map(l => l.trim()).filter(l => l && !l.startsWith("#"));
 }
 
-async function summarize({ transcript, date }, env) {
+async function summarize({ transcript, date, noSpeakers }, env) {
   const glossary = glossaryLines(env).join("\n");
   const tags = (env.TAGS || "").split(",").map(t => t.trim()).filter(Boolean);
   const system = `당신은 한국 제조업 회사의 회의록 정리 담당입니다.
-받아쓰기는 자동 음성 인식 결과라 사내 용어가 잘못 들린 곳이 있습니다. 줄 앞의 '이름:'은 화자 구분 결과입니다('참석자 1'처럼 이름이 없는 화자는 attendees에 넣지 마세요).
+받아쓰기는 자동 음성 인식 결과라 사내 용어가 잘못 들린 곳이 있습니다. ${noSpeakers ? "이 받아쓰기에는 화자 구분이 없습니다. 말한 사람은 내용으로 짐작될 때만 밝히세요." : "줄 앞의 '이름:'은 화자 구분 결과입니다('참석자 1'처럼 이름이 없는 화자는 attendees에 넣지 마세요)."}
 - 아래 용어집을 참고해 잘못 들린 용어를 바로잡으세요. 확신이 없으면 원문 뒤에 (?)를 붙이고 unclear_terms에 넣으세요.
 - 잡담과 인사는 빼고, 결정 사항, 이슈, 수치, 일정 위주로 정리하세요. 누가 무엇을 말했는지 중요하면 이름을 밝히세요.
 - '목요일' 같은 상대 날짜는 회의 날짜 기준으로 YYYY-MM-DD로 바꾸세요. action_items의 due도 YYYY-MM-DD, 없으면 null.
@@ -178,7 +209,7 @@ async function append(env, id, children) {
   return last;
 }
 
-async function saveNotion({ summary: s, date, transcript, type, notes, people }, env) {
+async function saveNotion({ summary: s, date, transcript, type, notes, people, source }, env) {
   const dues = s.action_items.map(a => a.due).filter(Boolean).sort();
   const props = {
     "회의명": { title: rt(s.title) },
@@ -188,7 +219,7 @@ async function saveNotion({ summary: s, date, transcript, type, notes, people },
     "언어": { multi_select: s.languages.map(name => ({ name })) },
     "태그": { multi_select: s.tags.map(name => ({ name })) },
     "회의 유형": { select: { name: type || "대면" } },
-    "녹음 출처": { select: { name: "아이패드 앱(CLOVA)" } },
+    "녹음 출처": { select: { name: source === "whisper" ? "아이패드 앱(무료)" : "아이패드 앱(CLOVA)" } },
     "상태": { status: { name: "정리 중" } },
     "메모": { rich_text: s.unclear_terms.length ? rt("확인 필요 용어: " + s.unclear_terms.join(", ")) : [] },
   };
