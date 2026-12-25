@@ -318,6 +318,7 @@ async function detail(id) {
     ${m.segments.length ? `<div class="card"><b>참석자 이름</b> <span class="muted">· 바꾼 뒤 "요약 다시 만들기"를 누르면 요약에도 반영돼요</span>
       ${Object.keys(m.speakers).map(k => `<div class="row" style="align-items:center;margin-top:8px"><span class="sw" style="background:${color(m,k)}"></span>
         <input value="${esc(m.speakers[k])}" onchange="renameSpeaker('${m.id}','${k}',this.value)"><span class="muted" style="white-space:nowrap">${m.segments.filter(g=>g.speaker===k).length}번</span></div>`).join("")}</div>` : ""}
+    ${m.tx?.diag ? diagCard(m.tx.diag) : ""}
     ${m.notes.length ? `<div class="card"><b>회의 중 메모</b>
       ${m.notes.map(n => `<div class="note"><span class="t" onclick="seek(${n.t})">${fmt(n.t)}</span><span>${n.star ? "★ " : ""}${esc(n.text)}</span></div>`).join("")}</div>` : ""}
     ${m.segments.length ? `<div class="card"><b>대본</b> <span class="muted">· 시간을 누르면 그 부분부터 재생</span>
@@ -331,6 +332,13 @@ async function detail(id) {
     document.querySelectorAll(".seg").forEach(el => { el.classList.remove("now"); if (+el.dataset.start <= t) now = el; });
     if (now) now.classList.add("now");
   });
+}
+function diagCard(d) {
+  const ps = d.pieces || [], sent = ps.filter(p => !p.skip), got = sent.filter(p => p.chars > 0);
+  const avg = sent.length ? sent.reduce((n, p) => n + p.rms, 0) / sent.length : 0;
+  return `<details class="card"><summary><b>진단 정보</b> <span class="muted">· 문제가 있을 때 이 화면을 캡처해 주세요</span></summary>
+    <p class="muted">읽기 ${esc(d.path || "-")} · 최대 소리 ${d.peak ?? "-"}${d.altPeak != null ? "/" + d.altPeak : ""}${d.altErr ? " (" + esc(d.altErr) + ")" : ""} · ${d.rate || "-"}Hz · ${d.channels || "-"}채널 · 조각 ${ps.length}개 · 무음 건너뜀 ${ps.length - sent.length} · 글자 받은 조각 ${got.length}/${sent.length} · 다시 시도 ${ps.filter(p => p.retry).length} · 총 ${d.chars ?? "-"}자 / ${d.minutes ?? "-"}분 · 평균 소리 ${avg.toFixed(4)}</p>
+    <p class="muted" style="font-family:monospace;font-size:12px;word-break:break-all">${ps.slice().sort((a, b) => a.t - b.t).map(p => `${fmt(p.t*1000)} ${p.rms}/${p.peak} ${p.skip ? "무음" : p.chars + "자"}`).join(" · ")}</p></details>`;
 }
 const COLORS = ["#1f6feb","#d9480f","#2b8a3e","#ae3ec9","#e67700","#0c8599","#c2255c","#5f3dc4"];
 function color(m, k) { return COLORS[Math.max(0, Object.keys(m.speakers).indexOf(k)) % COLORS.length]; }
@@ -426,6 +434,7 @@ async function decodeBlob(blob) {
   const buf = await blob.arrayBuffer();
   const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
   const ab = await new Promise((res, rej) => { const p = new Ctx(1, SR, SR).decodeAudioData(buf, res, rej); if (p && p.then) p.then(res, rej); });
+  DIAG.rate = ab.sampleRate; DIAG.channels = ab.numberOfChannels;
   if (ab.numberOfChannels === 1) return ab.getChannelData(0);
   const n = ab.length, out = new Float32Array(n);
   for (let c = 0; c < ab.numberOfChannels; c++) { const d = ab.getChannelData(c); for (let i = 0; i < n; i++) out[i] += d[i] / ab.numberOfChannels; }
@@ -433,12 +442,35 @@ async function decodeBlob(blob) {
 }
 // 긴 녹음은 아이패드 메모리를 아끼려고 win개 조각(5초 단위)씩 나눠서 풀어요.
 // 첫 조각에 파일 머리말이 있어서, 뒤쪽 묶음 앞에 첫 조각을 붙여 풀고 그 길이만큼 잘라 내요.
+// 다른 방법으로 풀기: 아이패드 기본 속도로 푼 뒤 직접 16kHz로 줄이기
+async function decodeAlt(blob) {
+  const buf = await blob.arrayBuffer();
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  try {
+    const ab = await new Promise((res, rej) => { const p = ctx.decodeAudioData(buf, res, rej); if (p && p.then) p.then(res, rej); });
+    const ch = [...Array(ab.numberOfChannels)].map((_, c) => ab.getChannelData(c)), r = ab.sampleRate / SR;
+    const n = Math.floor(ab.length / r), out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const a = Math.floor(i * r), b = Math.max(a + 1, Math.floor((i + 1) * r)); let v = 0;
+      for (const d of ch) for (let j = a; j < b; j++) v += d[j];
+      out[i] = v / ((b - a) * ch.length);
+    }
+    DIAG.altRate = ab.sampleRate;
+    return out;
+  } finally { ctx.close?.(); }
+}
+let DIAG = {};
 async function* audioWindows(blobs, win) {
   const whole = async function* () {
-    const x = await decodeBlob(new Blob(blobs)); const W = win * CHUNK_SEC * SR;
+    DIAG.path = "whole";
+    let x = await decodeBlob(new Blob(blobs)); const W = win * CHUNK_SEC * SR;
+    DIAG.peak = +peak(x).toFixed(3);
+    if (DIAG.peak < 0.01) {   // 회의 전체가 무음일 리 없으니 다른 방법으로 다시 풀기
+      try { const y = await decodeAlt(new Blob(blobs)); DIAG.altPeak = +peak(y).toFixed(3); if (DIAG.altPeak > DIAG.peak) { x = y; DIAG.path = "whole-alt"; } } catch (e) { DIAG.altErr = e.message; }
+    }
     for (let a = 0, w = 0; a < x.length; a += W, w++) yield { w, start: a, x: x.subarray(a, Math.min(x.length, a + W)) };
   };
-  if (blobs.length <= win) { yield* whole(); return; }
+  if (blobs.length <= Math.max(win, 480)) { yield* whole(); return; }   // 40분 이하는 한 번에 풀기
   let h = 0; try { h = (await decodeBlob(blobs[0])).length; } catch {}
   const part = async a => {
     const b = Math.min(blobs.length, a + win);
@@ -449,6 +481,7 @@ async function* audioWindows(blobs, win) {
   };
   const second = await part(win);
   if (!second) { yield* whole(); return; }
+  DIAG.path = "split";
   const first = await decodeBlob(new Blob(blobs.slice(0, win)));
   let start = 0;
   yield { w: 0, start, x: first }; start += first.length;
@@ -474,6 +507,7 @@ function cutPieces(x) {
   if (L - s > SR / 2) out.push([s, L]);
   return out;
 }
+function peak(x) { let p = 0; for (let i = 0; i < x.length; i += 4) { const v = Math.abs(x[i]); if (v > p) p = v; } return p; }
 function rms(x) { let e = 0; for (let i = 0; i < x.length; i += 4) e += x[i] * x[i]; return Math.sqrt(e / Math.max(1, x.length / 4)); }
 function wav(x) {
   const b = new ArrayBuffer(44 + x.length * 2), v = new DataView(b);
@@ -490,11 +524,13 @@ function tidy(t) {
   for (let i = 0; i < 3; i++) t = t.replace(/(.{1,40}?)(?:[\s,.!?]*\1){3,}/gu, "$1");
   return t;
 }
+// 조용한 부분에서 무료 엔진이 지어내는 흔한 문장
+const HALLU = /^(다음 영상에서 만나요|시청해 ?주셔서 감사합니다|구독과 좋아요|구독, 좋아요|MBC 뉴스|자막 제공|영상 편집|이 영상은)[\s\S]{0,30}$/;
 function tidySegments(segs) {
   const out = [];
   for (const g of segs) {
     const text = tidy(g.text);
-    if (!text || /^회의 용어:/.test(text)) continue;
+    if (!text || /^회의 용어:/.test(text) || HALLU.test(text)) continue;
     const n = out.length;
     if (n >= 2 && out[n-1].text === text && out[n-2].text === text) continue;
     out.push({ ...g, text });
@@ -509,7 +545,7 @@ async function transcribeMeeting(id, engine) {
   if (m.tx && (!engine || m.tx.engine === engine)) engine = m.tx.engine;
   else m.tx = { engine: engine || "whisper", done: {} };
   engine = m.tx.engine;
-  const tx = m.tx; await DB.put(m);
+  const tx = m.tx; DIAG = tx.diag = tx.diag?.pieces ? tx.diag : { pieces: [] }; await DB.put(m);
   let saving = Promise.resolve();
   const save = () => (saving = saving.then(async () => { const mm = await DB.get(id); mm.tx = tx; await DB.put(mm); }));
   const chunks = await DB.chunks(id);
@@ -554,9 +590,12 @@ async function transcribeMeeting(id, engine) {
           while (next < pieces.length) {
             const k = next++, [a, b] = pieces[k], y = x.subarray(a, b);
             await run(`${pi}:${w}:${k}`, async () => {
-              if (rms(y) < 0.0015) return [];   // 거의 무음은 보내지 않아요
-              const fd = new FormData(); fd.append("audio", wav(y), "piece.wav"); fd.append("language", settings().lang || "ko");
+              const lv = rms(y), d = { t: Math.round(base + a / SR), rms: +lv.toFixed(4), peak: +peak(y).toFixed(3), chars: 0 };
+              DIAG.pieces.push(d);
+              if (lv < 0.0005) { d.skip = 1; return []; }   // 완전한 무음은 보내지 않아요
+              const fd = new FormData(); fd.append("audio", wav(y), "piece.wav"); fd.append("language", settings().lang || "ko"); fd.append("rms", String(lv));
               const r = await api("/whisper", fd, true);
+              d.chars = r.segments.reduce((n, g) => n + g.text.length, 0); if (r.retried) d.retry = 1;
               const t0 = base + a / SR;
               return r.segments.map(g => ({ start: t0 + g.start, end: t0 + Math.min(g.end, (b - a) / SR), text: g.text, speaker: "1" }));
             });
@@ -575,12 +614,15 @@ async function transcribeMeeting(id, engine) {
   const keys = Object.keys(tx.done).sort((a, b) => { const x = order(a), y = order(b); for (let i = 0; i < 3; i++) if ((x[i]||0) !== (y[i]||0)) return (x[i]||0) - (y[i]||0); return 0; });
   let segs = keys.flatMap(k => tx.done[k]);
   if (engine === "whisper") segs = tidySegments(segs);
+  const chars = segs.reduce((n, g) => n + g.text.length, 0), mins = Math.max(1, (endSec || total) / 60);
+  tx.diag.chars = chars; tx.diag.minutes = +mins.toFixed(1);
   const m2 = await DB.get(id);
   m2.segments = segs; m2.engine = engine; m2.tx = tx;
   if (endSec) m2.duration = Math.round(endSec * 1000);   // 실제 소리 길이로 바로잡기
   const labels = [...new Set(segs.map(g => g.speaker))].sort((a,b) => a.localeCompare(b, undefined, {numeric:true}));
   m2.speakers = Object.fromEntries(labels.map(l => [l, (m2.speakers || {})[l] || (engine === "whisper" ? "참석자" : "참석자 " + l)]));
   await DB.put(m2);
+  if (mins >= 2 && chars < mins * 40) throw new Error(`받아쓴 글자가 너무 적어요 (${Math.round(mins)}분 녹음에 ${chars}자). 요약은 하지 않았어요. 화면 아래 '진단 정보'를 캡처해서 보내 주세요.`);
 }
 function transcriptText(m, withNotes = true) {
   let t = m.segments.map(g => `[${fmt(g.start*1000)}] ${m.speakers[g.speaker] || "참석자 " + g.speaker}: ${g.text}`).join("\n");

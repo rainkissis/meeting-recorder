@@ -106,11 +106,19 @@ async function whisper(req, env) {
   if (lang !== "auto") input.language = lang;
   const words = glossaryLines(env).map(l => l.split("=")[0].replace(/\(.*?\)/g, "").trim()).filter(Boolean).slice(0, 60);
   if (words.length) input.initial_prompt = "회의 용어: " + words.join(", ");
-  const r = await env.AI.run("@cf/openai/whisper-large-v3-turbo", input);
-  return {
-    segments: (r.segments || []).map(g => ({ start: +g.start || 0, end: +g.end || 0, text: (g.text || "").trim() })).filter(g => g.text),
-    text: r.text || "",
+  const secs = Math.max(0, (bytes.length - 44) / 32000);   // 16kHz 16bit 한 채널 WAV
+  const read = r => {
+    let segs = (r.segments || []).map(g => ({ start: +g.start || 0, end: +g.end || 0, text: (g.text || "").trim() })).filter(g => g.text);
+    if (!segs.length && (r.text || "").trim()) segs = [{ start: 0, end: secs, text: r.text.trim() }];   // 구간 정보 없이 글만 온 경우
+    return segs;
   };
+  let segments = read(await env.AI.run("@cf/openai/whisper-large-v3-turbo", input)), retried = false;
+  // 소리가 있는데 비어 오면 말소리 감지(VAD)를 끄고 한 번 더
+  if (!segments.length && +(form.get("rms") || 0) > 0.003) {
+    retried = true;
+    segments = read(await env.AI.run("@cf/openai/whisper-large-v3-turbo", { ...input, vad_filter: false }));
+  }
+  return { segments, retried };
 }
 
 // ---------- Claude: 회의록 요약 ----------
