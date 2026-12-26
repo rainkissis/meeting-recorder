@@ -2,3 +2,7 @@ name = "dry-pond-4965-meeting-recorder"
 main = "worker.js"
 compatibility_date = "2026-11-01"
 workers_dev = true
+
+# 무료 받아쓰기 엔진 (Workers AI Whisper). 대시보드에서는 Settings > Bindings > Workers AI, 이름 AI
+[ai]
+binding = "AI"
