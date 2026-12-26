@@ -1,0 +1,6 @@
+# 키와 사내 용어집은 이 공개 저장소에 올리지 않아요
+keys.txt
+glossary.txt
+*.secret*
+.wrangler/
+node_modules/

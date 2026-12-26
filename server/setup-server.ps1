@@ -51,5 +51,5 @@ try { npx --yes wrangler@4 secret bulk $tmp } finally { Remove-Item $tmp -Force 
 Write-Host "[5/5] 끝!" -ForegroundColor Green
 Write-Host ""
 Write-Host "아이패드 '회의 녹음' 앱 → ⚙ 설정에 아래 두 가지를 넣으세요."
-Write-Host "  서버 주소   : https://dry-pond-4965-meeting-recorder.bluely47.workers.dev"
+Write-Host "  서버 주소   : 위 [3/5]에서 wrangler가 보여 준 https://....workers.dev 주소"
 Write-Host "  앱 비밀번호 : $($k['APP_KEY'])"

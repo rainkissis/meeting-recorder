@@ -16,8 +16,10 @@
 
 const ALLOWED_ORIGINS = ["https://rainkissis.github.io"];
 
+const VERSION = "2026-12-26";   // 앱이 이 값으로 서버 코드가 최신인지 확인해요
+
 export default {
-  async fetch(req, rawEnv) {
+  async fetch(req, rawEnv, ctx) {
     // 대시보드에 붙여 넣을 때 앞뒤에 섞인 공백·줄바꿈을 없애요
     const env = Object.fromEntries(Object.entries(rawEnv).map(([k, v]) => [k, typeof v === "string" ? v.trim() : v]));
     const origin = req.headers.get("Origin") || "";
@@ -33,12 +35,26 @@ export default {
       new Response(JSON.stringify(data), { status, headers: { ...cors, "Content-Type": "application/json; charset=utf-8" } });
 
     if (!env.APP_KEY || (req.headers.get("X-App-Key") || "").trim() !== env.APP_KEY) return json({ error: "앱 비밀번호가 맞지 않아요." }, 401);
-    const path = new URL(req.url).pathname;
+    const url = new URL(req.url), path = url.pathname;
+    // 오래 걸리는 일(긴 회의 요약, CLOVA)은 앱이 ?ka=1 을 붙이면 먼저 응답을 열고 10초마다 공백을 보내
+    // 아이패드나 회사 네트워크가 "응답 없음"으로 연결을 끊지 않게 해요. 결과(또는 {error})는 맨 끝에 와요.
+    const slow = work => {
+      if (!url.searchParams.get("ka")) return work.then(json);
+      const { readable, writable } = new TransformStream();
+      const w = writable.getWriter(), enc = new TextEncoder(), say = s => w.write(enc.encode(s)).catch(() => {});
+      say(" ");
+      const tick = setInterval(() => say(" "), 10000);
+      const done = work.then(d => JSON.stringify(d), e => JSON.stringify({ error: String(e.message || e) }))
+        .then(s => { clearInterval(tick); return say(s); }).then(() => w.close()).catch(() => clearInterval(tick));
+      if (ctx && ctx.waitUntil) ctx.waitUntil(done);
+      return new Response(readable, { headers: { ...cors, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store, no-transform" } });
+    };
     try {
-      if (path === "/ping") return json({ ok: true, clova: !!env.CLOVA_SECRET_KEY, whisper: !!env.AI, claude: !!env.ANTHROPIC_API_KEY, notion: !!env.NOTION_TOKEN });
-      if (path === "/transcribe" && req.method === "POST") return json(await transcribe(req, env));
+      if (path === "/ping") return json({ ok: true, version: VERSION, clova: !!env.CLOVA_SECRET_KEY, whisper: !!env.AI, claude: !!env.ANTHROPIC_API_KEY, notion: !!env.NOTION_TOKEN });
+      // 요청 내용은 응답을 열기 전에 다 읽어 둬야 해요 (Workers는 응답을 시작하면 요청을 더 못 읽어요)
+      if (path === "/transcribe" && req.method === "POST") { const form = await req.formData(); return await slow(transcribe(form, env)); }
       if (path === "/whisper" && req.method === "POST") return json(await whisper(req, env));
-      if (path === "/summarize" && req.method === "POST") return json(await summarize(await req.json(), env));
+      if (path === "/summarize" && req.method === "POST") { const body = await req.json(); return await slow(summarize(body, env)); }
       if (path === "/notion" && req.method === "POST") return json(await saveNotion(await req.json(), env));
       return json({ error: "없는 주소예요." }, 404);
     } catch (e) {
@@ -48,8 +64,7 @@ export default {
 };
 
 // ---------- CLOVA Speech: 화자 구분 받아쓰기 ----------
-async function transcribe(req, env) {
-  const form = await req.formData();
+async function transcribe(form, env) {
   const media = form.get("media");
   if (!media) throw new Error("녹음 파일이 없어요.");
   const opts = JSON.parse(form.get("options") || "{}");
@@ -152,7 +167,7 @@ async function summarize({ transcript, date, noSpeakers }, env) {
   const glossary = glossaryLines(env).join("\n");
   const tags = (env.TAGS || "").split(",").map(t => t.trim()).filter(Boolean);
   const system = `당신은 한국 제조업 회사의 회의록 정리 담당입니다.
-받아쓰기는 자동 음성 인식 결과라 사내 용어가 잘못 들린 곳이 있습니다. ${noSpeakers ? "이 받아쓰기에는 화자 구분이 없습니다. 말한 사람은 내용으로 짐작될 때만 밝히세요." : "줄 앞의 '이름:'은 화자 구분 결과입니다('참석자 1'처럼 이름이 없는 화자는 attendees에 넣지 마세요)."}
+받아쓰기는 자동 음성 인식 결과라 사내 용어가 잘못 들린 곳이 있습니다. ${noSpeakers ? "이 받아쓰기에는 화자 구분이 없습니다. 말한 사람은 내용으로 짐작될 때만 밝히세요." : "줄 앞의 '이름:'은 화자 구분 결과입니다('참석자 1', '화자 1'처럼 이름이 없는 화자는 attendees에 넣지 마세요)."}
 - 아래 용어집을 참고해 잘못 들린 용어를 바로잡으세요. 확신이 없으면 원문 뒤에 (?)를 붙이고 unclear_terms에 넣으세요.
 - 잡담과 인사는 빼고, 결정 사항, 이슈, 수치, 일정 위주로 정리하세요. 누가 무엇을 말했는지 중요하면 이름을 밝히세요.
 - '목요일' 같은 상대 날짜는 회의 날짜 기준으로 YYYY-MM-DD로 바꾸세요. action_items의 due도 YYYY-MM-DD, 없으면 null.
@@ -168,7 +183,7 @@ ${glossary || ""}`;
     headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2026-10-21", "content-type": "application/json" },
     body: JSON.stringify({
       model: "claude-opus-5-5",
-      max_tokens: 16000,
+      max_tokens: 32000,   // 상한일 뿐이고 실제로 쓴 만큼만 요금이 나와요 (2시간 회의도 끊기지 않게)
       output_config: { effort: "medium", format: { type: "json_schema", schema: SUMMARY_SCHEMA } },
       system,
       messages: [{ role: "user", content: `회의 날짜: ${date}\n\n받아쓰기:\n${transcript}` }],
@@ -183,32 +198,66 @@ ${glossary || ""}`;
 }
 
 // ---------- Notion: 회의록 데이터베이스에 저장 ----------
-const rt = t => { const out = []; for (let i = 0; i < (t || "").length; i += 1900) out.push({ type: "text", text: { content: t.slice(i, i + 1900) } }); return out; };
-const block = (kind, text, extra = {}) => ({ object: "block", type: kind, [kind]: { rich_text: rt(text), ...extra } });
+// 무료 Notion은 블록 수에 평생 한도(5,000개)가 걸릴 수 있어서 블록을 적게 써요: 회의 하나에 10개 안팎.
+// 긴 글은 한 문단 블록 안에 글 조각(1900자)을 최대 40개까지 묶어요.
+// (Notion 한도: 글 조각 2000자, 조각 100개, 한 번에 500KB. 한글은 한 글자 3바이트라 40개 × 1900자 ≈ 230KB)
+const MAX = 1900, PER_BLOCK = 40;
+function cut(t) {   // 1900자씩 자르기 (이모지 같은 두 칸짜리 글자는 반으로 자르지 않아요)
+  const out = []; t = String(t || "");
+  for (let i = 0; i < t.length;) {
+    let j = Math.min(t.length, i + MAX);
+    if (j < t.length && /[\ud800-\udbff]/.test(t[j - 1])) j--;
+    out.push(t.slice(i, j)); i = j;
+  }
+  return out;
+}
+const item = (content, bold) => ({ type: "text", text: { content }, ...(bold ? { annotations: { bold: true } } : {}) });
+const rt = t => cut(t).slice(0, 100).map(c => item(c));
+const block = (kind, rich, extra = {}) => ({ object: "block", type: kind, [kind]: { rich_text: typeof rich === "string" ? rt(rich) : rich, ...extra } });
 
-function mdBlocks(md) {
+// [{text, bold}] 줄들을 글 조각으로 묶어 문단 블록 몇 개로
+function packed(lines) {
+  const items = []; let cur = null;
+  for (const { text, bold = false } of lines) for (const c of cut(text)) {
+    if (cur && cur.bold === bold && cur.content.length + c.length <= MAX) cur.content += c;
+    else items.push(cur = { content: c, bold });
+  }
+  const out = [];
+  for (let i = 0; i < items.length; i += PER_BLOCK) out.push(block("paragraph", items.slice(i, i + PER_BLOCK).map(x => item(x.content, x.bold))));
+  return out;
+}
+
+// 요약 본문(## 소제목, - 글머리표)을 굵은 소제목 + "• " 줄로
+function mdLines(md) {
   const out = [];
   for (const line of (md || "").split("\n")) {
     const s = line.trim();
     if (!s) continue;
-    if (s.startsWith("### ")) out.push(block("heading_3", s.slice(4)));
-    else if (/^#{1,2} /.test(s)) out.push(block("heading_2", s.replace(/^#+ /, "")));
-    else if (s.startsWith("- [ ] ")) out.push(block("to_do", s.slice(6), { checked: false }));
-    else if (/^[-*] /.test(s)) out.push(block("bulleted_list_item", s.slice(2)));
-    else out.push(block("paragraph", s));
+    const h = s.match(/^#{1,6}\s+(.+)$/);
+    if (out.length) out.push({ text: h ? "\n\n" : "\n" });
+    out.push(h ? { text: h[1].replace(/\*\*/g, ""), bold: true }
+               : { text: s.replace(/^[-*]\s+(\[[ xX]\]\s+)?/, "• ").replace(/\*\*(.+?)\*\*/g, "$1") });
   }
   return out;
 }
 
 async function notion(env, method, path, body) {
-  const r = await fetch("https://api.notion.com/v1" + path, {
-    method,
-    headers: { Authorization: `Bearer ${env.NOTION_TOKEN}`, "Notion-Version": "2025-09-03", "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = await r.json();
-  if (!r.ok) throw new Error(`Notion 오류 ${r.status}: ${data.message || ""}`);
-  return data;
+  for (let tries = 0; ; tries++) {
+    const r = await fetch("https://api.notion.com/v1" + path, {
+      method,
+      headers: { Authorization: `Bearer ${env.NOTION_TOKEN}`, "Notion-Version": "2025-09-03", "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    // 너무 자주 보냈거나(429) 잠시 바쁠 때(503)는 처리되지 않은 요청이라 잠깐 쉬었다가 다시 보내요
+    if ((r.status === 429 || r.status === 503) && tries < 3) {
+      const wait = Math.min(10, +r.headers.get("Retry-After") || 2 ** tries);
+      await new Promise(res => setTimeout(res, wait * 1000));
+      continue;
+    }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`Notion 오류 ${r.status}: ${data.message || ""}`);
+    return data;
+  }
 }
 
 async function append(env, id, children) {
@@ -217,31 +266,39 @@ async function append(env, id, children) {
   return last;
 }
 
+const isDate = d => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) && !isNaN(Date.parse(d));
+const SOURCES = { whisper: "아이패드 앱(무료)", clova: "아이패드 앱(CLOVA)" };
+
 async function saveNotion({ summary: s, date, transcript, type, notes, people, source }, env) {
-  const dues = s.action_items.map(a => a.due).filter(Boolean).sort();
+  const actions = s.action_items || [];
+  const dues = actions.map(a => a.due).filter(isDate).sort();
   const props = {
-    "회의명": { title: rt(s.title) },
-    "날짜": { date: { start: date } },
+    "회의명": { title: rt(s.title || "회의") },
     "요약": { rich_text: rt(s.one_line) },
-    "참석자": { rich_text: rt(people || s.attendees.join(", ")) },
-    "언어": { multi_select: s.languages.map(name => ({ name })) },
-    "태그": { multi_select: s.tags.map(name => ({ name })) },
+    "참석자": { rich_text: rt(people || (s.attendees || []).join(", ")) },
+    "언어": { multi_select: (s.languages || []).map(name => ({ name })) },
+    "태그": { multi_select: (s.tags || []).map(name => ({ name: String(name).replace(/,/g, " ").slice(0, 100) })) },
     "회의 유형": { select: { name: type || "대면" } },
-    "녹음 출처": { select: { name: source === "whisper" ? "아이패드 앱(무료)" : "아이패드 앱(CLOVA)" } },
+    // 받아쓴 곳: 앱 녹음이면 엔진, 붙여 넣은 대본이면 다글로/클로바노트 등 (없는 선택지는 Notion이 새로 만들어요)
+    "녹음 출처": { select: { name: (SOURCES[source] || String(source || "기타")).replace(/,/g, " ").slice(0, 100) } },
     "상태": { status: { name: "정리 중" } },
-    "메모": { rich_text: s.unclear_terms.length ? rt("확인 필요 용어: " + s.unclear_terms.join(", ")) : [] },
+    "메모": { rich_text: (s.unclear_terms || []).length ? rt("확인 필요 용어: " + s.unclear_terms.join(", ")) : [] },
   };
+  if (isDate(date)) props["날짜"] = { date: { start: date } };
   if (dues.length) props["다음 기한"] = { date: { start: dues[0] } };
 
-  const body = [block("heading_2", "액션 아이템")];
-  for (const a of s.action_items) {
-    const extra = [a.owner, a.due].filter(Boolean).join(" / ");
-    body.push(block("to_do", a.task + (extra ? ` (${extra})` : ""), { checked: false }));
+  const body = [];
+  if (actions.length) {
+    body.push(block("heading_2", "액션 아이템"));
+    for (const a of actions) {
+      const extra = [a.owner, a.due].filter(Boolean).join(" / ");
+      body.push(block("to_do", a.task + (extra ? ` (${extra})` : ""), { checked: false }));
+    }
   }
-  body.push(...mdBlocks(s.body_markdown));
+  body.push(block("heading_2", "회의 내용"), ...packed(mdLines(s.body_markdown)));
   if (notes && notes.length) {
-    body.push(block("heading_2", "회의 중 메모"));
-    for (const n of notes) body.push(block("bulleted_list_item", `[${n.time}] ${n.star ? "★ " : ""}${n.text}`));
+    body.push(block("heading_2", "회의 중 메모"),
+      ...packed(notes.map((n, i) => ({ text: (i ? "\n" : "") + (n.time ? `[${n.time}] ` : "") + (n.star ? "★ " : "") + n.text }))));
   }
   const page = await notion(env, "POST", "/pages", {
     parent: { type: "data_source_id", data_source_id: env.NOTION_DATA_SOURCE_ID },
@@ -250,14 +307,14 @@ async function saveNotion({ summary: s, date, transcript, type, notes, people, s
   });
   if (body.length > 100) await append(env, page.id, body.slice(100));
 
-  // 받아쓰기 원문은 접어 두는 제목 안에
-  const toggle = await append(env, page.id, [{ object: "block", type: "heading_2", heading_2: { rich_text: rt("받아쓰기 원문"), is_toggleable: true } }]);
-  const chunks = []; let buf = "";
-  for (const line of (transcript || "").split("\n")) {
-    if (buf.length + line.length > 1800) { chunks.push(buf); buf = ""; }
-    buf += line + "\n";
+  // 받아쓰기 원문은 접어 두는 제목 안에. 페이지는 이미 만들어졌으니, 여기서 실패하면 페이지 주소와 함께 알려만 줘요
+  // (다시 저장을 눌러 같은 회의록이 두 개 생기지 않게).
+  try {
+    const toggle = await append(env, page.id, [{ object: "block", type: "heading_2", heading_2: { rich_text: rt("받아쓰기 원문"), is_toggleable: true } }]);
+    const lines = (transcript || "").split("\n").map((l, i) => ({ text: (i ? "\n" : "") + l }));
+    for (const b of packed(lines)) await notion(env, "PATCH", `/blocks/${toggle.results[0].id}/children`, { children: [b] });
+  } catch (e) {
+    return { url: page.url, warn: `받아쓰기 원문은 다 넣지 못했어요 (${e.message}). 원문은 앱에 남아 있어요.` };
   }
-  if (buf) chunks.push(buf);
-  await append(env, toggle.results[0].id, chunks.map(c => block("paragraph", c.trim())));
   return { url: page.url };
 }
