@@ -126,7 +126,7 @@ function setup() {
         <label>날짜<input id="date" type="date" value="${today()}"></label>
         <label>유형<select id="type"><option>대면</option><option>화상</option><option>전화</option></select></label>
       </div>
-      <label>참석자 (선택, 쉼표로 구분)<input id="people" placeholder="예: 윤 팀장, 김 과장"></label>
+      <label>참석자 (선택, 쉼표로 구분)<input id="people" placeholder="예: 김 팀장, 이 과장"></label>
       ${MIME ? "" : `<p style="color:var(--rec)">이 브라우저는 녹음을 지원하지 않아요. Safari로 열어 주세요.</p>`}
       <div class="row" style="justify-content:flex-end"><button class="sub" onclick="go('home')">취소</button>
       <button class="rec" onclick="startMeeting()" ${MIME ? "" : "disabled"}>● 녹음 시작</button></div>
@@ -149,7 +149,7 @@ async function paste(id) {
         <label>유형<select id="type">${opt(["대면", "화상", "전화"], m?.type)}</select></label>
       </div>
       <div class="grid">
-        <label>참석자 (선택, 쉼표로 구분)<input id="people" value="${esc(m?.people || "")}" placeholder="예: 윤 팀장, 김 과장"></label>
+        <label>참석자 (선택, 쉼표로 구분)<input id="people" value="${esc(m?.people || "")}" placeholder="예: 김 팀장, 이 과장"></label>
         <label>받아쓴 곳<select id="from">${opt(FROMS, FROMS.includes(from) ? from : "다글로")}</select></label><span></span>
       </div>
       <label>대본<textarea id="raw" rows="12" placeholder="받아쓴 대본 전체를 복사해서 여기에 붙여 넣어 주세요.">${esc(m?.raw || "")}</textarea></label>
